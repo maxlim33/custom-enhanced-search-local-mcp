@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "custom-enhanced-search": {
+      "type": "stdio",
+      "command": "/opt/homebrew/bin/node",
+      "args": [
+        "/Users/b3co0l/Projects/custom-enhanced-search-mcp/dist/stdio.js"
+      ],
+      "env": {
+        "ATLASSIAN_EMAIL": "your-atlassian-email@example.com",
+        "ATLASSIAN_API_TOKEN": "your-atlassian-api-token"
+      }
+    }
+  }
+}
