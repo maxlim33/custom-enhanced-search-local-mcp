@@ -60,17 +60,7 @@ The same block works as a Claude Code project config (`.mcp.json`) or user confi
 
 ## Confirm the Jira site
 
-Install the skill at [`.claude/skills/enhanced-search-filters`](.claude/skills/enhanced-search-filters/SKILL.md) so Claude asks you to confirm the site before it creates, updates, or deletes filters.
-
-Copy that folder to `~/.claude/skills/enhanced-search-filters/`. Claude then follows this sequence:
-
-1. Ask for the Jira Cloud site if you have not already given it, for example `https://your-site.atlassian.net`.
-2. Repeat that exact URL and wait until you confirm it.
-3. Call the tool with that URL as `jiraBaseUrl`.
-
-A confirmation lasts for the rest of the conversation while the URL stays the same. A different site needs a new confirmation.
-
-The tools also reject a URL that is not an `https` site origin. `https://your-site.atlassian.net/jira` and a URL with a query string both fail.
+Each tool takes `jiraBaseUrl`. Pass the site origin only, such as `https://your-site.atlassian.net`, after you have confirmed that exact site. A path, query string, or credentials in the URL are rejected. `https://your-site.atlassian.net/jira` fails.
 
 ## Enhanced Search filters and Jira filters
 
