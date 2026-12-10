@@ -7,8 +7,27 @@ import groovy.json.JsonOutput
 //
 // ---------------------------------------------------------------------------
 // Inputs
+//
+// Enhanced Search deletes are two runs. Jira only lets the owner delete an
+// Enhanced Search filter, and Enhanced Search copies that owner on its
+// background sync. Changing the owner and deleting in one run can happen
+// before that sync.
+//
+//   step = 'claim'   Make the API user the Jira owner of each Enhanced Search
+//                    filter. This does not delete anything, and it does not
+//                    give the filter back. Native Jira filters are left alone.
+//                    When a filter was owned by someone else, wait at least one
+//                    filter sync interval. The default is 5 minutes. Change it
+//                    in ScriptRunner settings:
+//                    https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period
+//   step = 'delete'  Delete a native Jira filter with the Jira API. No owner
+//                    change. Delete an Enhanced Search filter through the Forge
+//                    app only after it appears in the API user's own Enhanced
+//                    Search filters. Do not change the owner back.
 // ---------------------------------------------------------------------------
 final filterIds = ['14516', '14515', '14517']
+final step      = 'claim' // 'claim' or 'delete'
+final DRY_RUN   = true
 
 final SITE      = baseUrl
 final EMAIL     = MLIM_EMAIL     // Save in Script Variables
@@ -56,7 +75,66 @@ def describe = { String id ->
 notFound.each { logger.warn("Skipping ${it}: not found, or not visible to ${EMAIL}") }
 esIds.each    { logger.info("Enhanced Search filter: ${describe(it)}") }
 jiraIds.each  { logger.info("Standard Jira filter:   ${describe(it)}") }
-jiraIds.each { id -> delete("${SITE}/rest/api/3/filter/${id}").basicAuth(EMAIL, API_TOKEN).asString() }
+
+final String accountId = get("${SITE}/rest/api/3/myself")
+    .basicAuth(EMAIL, API_TOKEN)
+    .asObject(Map).body['accountId']
+
+def changeOwner = { String id, String newOwnerAccountId ->
+    def resp = put("${SITE}/rest/api/3/filter/${id}/owner")
+        .basicAuth(EMAIL, API_TOKEN)
+        .header('Content-Type', 'application/json')
+        .header('Accept', 'application/json')
+        .body([accountId: newOwnerAccountId])
+        .asObject(Map)
+    if (!(resp.status in [200, 204])) {
+        throw new IllegalStateException("Owner change failed for ${id} (HTTP ${resp.status}): ${resp.body}")
+    }
+}
+
+if (step == 'claim') {
+    def claimedFromSomeoneElse = false
+    esIds.each { id ->
+        def ownerAccountId = filters[id]['owner']?['accountId']?.toString()
+        if (!ownerAccountId) {
+            logger.warn("Skipping ${id}: filter did not include an owner accountId")
+            return
+        }
+        if (ownerAccountId == accountId) {
+            logger.info("Already owned by the API user: ${describe(id)}")
+            return
+        }
+        claimedFromSomeoneElse = true
+        if (DRY_RUN) {
+            logger.info("Would claim ${describe(id)}. Original owner ${ownerAccountId} is not restored.")
+        } else {
+            changeOwner(id, accountId)
+            logger.info("Claimed ${describe(id)}. Original owner ${ownerAccountId} is not restored.")
+        }
+    }
+    jiraIds.each { logger.info("Native Jira filter ${describe(it)}: no ownership change. Delete it with step = 'delete'.") }
+    if (claimedFromSomeoneElse) {
+        logger.info("Wait at least one filter sync interval before step = 'delete'. The default is 5 minutes: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period")
+    }
+    return
+}
+
+if (step != 'delete') {
+    throw new IllegalArgumentException("step must be 'claim' or 'delete'. Received: ${step}")
+}
+
+jiraIds.each { id ->
+    if (DRY_RUN) {
+        logger.info("Would delete native Jira filter ${describe(id)} without changing its owner")
+        return
+    }
+    def resp = delete("${SITE}/rest/api/3/filter/${id}").basicAuth(EMAIL, API_TOKEN).asString()
+    if (!(resp.status in [200, 204])) {
+        logger.warn("Jira delete failed for ${id} (HTTP ${resp.status}): ${resp.body}")
+        return
+    }
+    logger.info("Deleted native Jira filter ${describe(id)}")
+}
 
 if (!esIds) return
 
@@ -176,4 +254,23 @@ invokeExtension = { String path, String method, Map additionalHeaders = [:], Map
     return invokeExtensionResponse.body['data']['invokeExtension']['response']?['body']?['payload']?['body']
 }
 
-esIds.each { id -> invokeExtension("/sr-dispatcher/jira/token/enhanced-search-filters/$id", "DELETE") }
+def ownEsFilters = invokeExtension("/sr-dispatcher/jira/token/enhanced-search-filters", "GET") as List
+def ownIds = (ownEsFilters ?: []).collect { it['id']?.toString() } as Set
+
+esIds.each { id ->
+    def ownerAccountId = filters[id]['owner']?['accountId']?.toString()
+    if (ownerAccountId != accountId) {
+        logger.warn("Skipping ${id}: owned by ${ownerAccountId}. Run step = 'claim', wait one filter sync interval, then run step = 'delete'. Do not change the owner back.")
+        return
+    }
+    if (!(id in ownIds)) {
+        logger.warn("Skipping ${id}: Enhanced Search has not caught up. It is not in the API user's own Enhanced Search filters yet. Wait one filter sync interval, then run step = 'delete' again. The default is 5 minutes. Do not change the owner back.")
+        return
+    }
+    if (DRY_RUN) {
+        logger.info("Would delete Enhanced Search filter ${describe(id)} without changing the owner back")
+        return
+    }
+    invokeExtension("/sr-dispatcher/jira/token/enhanced-search-filters/$id", "DELETE")
+    logger.info("Deleted Enhanced Search filter ${describe(id)}")
+}

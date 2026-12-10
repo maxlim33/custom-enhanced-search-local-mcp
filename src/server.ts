@@ -2,9 +2,9 @@ import packageJson from "../package.json" with { type: "json" };
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
-  createEnhancedSearchFilter,
+  createEnhancedSearchFilters,
   deleteEnhancedSearchFilters,
-  updateEnhancedSearchFilter,
+  updateEnhancedSearchFilters,
 } from "./enhanced-search-client.js";
 
 export function getServer(): McpServer {
@@ -16,9 +16,9 @@ export function getServer(): McpServer {
   server.registerTool(
     "update_enhanced_search_filter",
     {
-      title: "Update Enhanced Search filter",
+      title: "Update Enhanced Search filters",
       description:
-        "Replaces an Enhanced Search filter's query, name, group and project sharing, share-with-all flag, and sync setting through the Forge app. Pass jiraBaseUrl only after the user has explicitly confirmed that exact site. Omitted groups, projects, shareWithAll, and syncFilter clear sharing and turn sync off. Temporarily takes ownership when the API user does not own the filter, then restores the original owner.",
+        "Updates one or more ScriptRunner for Jira Cloud Enhanced Search filters. Does not validate JQL. dryRun defaults to true. step \"claim\" only changes Jira ownership to the API user and returns each original owner. When waitForSync is true, ask the user to input their filter sync interval before apply. The default is 5 minutes. They can view or change it in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period. Wait at least the interval they give. step \"apply\" updates a filter only after Enhanced Search lists it under the API user, then restores originalOwnerAccountId when that is someone else. shareWithAll true ignores groups and projects. Pass jiraBaseUrl only after the user has explicitly confirmed that exact site.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -32,54 +32,61 @@ export function getServer(): McpServer {
           .describe(
             "Jira Cloud site the user confirmed, e.g. https://your-site.atlassian.net. Origin only, no path."
           ),
-        filterId: z
-          .string()
-          .min(1)
-          .describe("Jira filter ID to update, e.g. 13494"),
-        jql: z
-          .string()
-          .min(1)
+        dryRun: z
+          .boolean()
+          .default(true)
+          .describe("When true, report what the step would do without changing filters. Set false only after the user accepts a dry run."),
+        step: z
+          .enum(["claim", "apply"])
           .describe(
-            'Desired Enhanced Search JQL, e.g. issueFunction in linkedIssuesOf("project = MLIM") and status != "Resolved"'
+            'claim transfers Jira ownership to the API user and does not edit the filter. apply updates the filter after Enhanced Search has caught up, then restores the original owner.'
           ),
-        filterName: z.string().min(1).describe("New name of the Jira filter"),
-        groupNames: z
-          .array(z.string().min(1))
-          .default([])
-          .describe("Jira group names to share the filter with. Replaces existing group shares."),
-        projectKeys: z
-          .array(z.string().min(1))
-          .default([])
-          .describe("Jira project keys to share the filter with, e.g. MLIM, SHR. Replaces existing project shares."),
-        shareWithAll: z
-          .boolean()
-          .default(false)
-          .describe("If true, share with all logged-in users and override groups/projects"),
-        syncFilter: z
-          .boolean()
-          .default(false)
-          .describe("Whether Enhanced Search should keep the filter in sync"),
+        filters: z
+          .array(
+            z.object({
+              filterId: z.string().min(1).describe("Jira filter ID to update, e.g. 13494"),
+              name: z.string().min(1).describe("New name of the Jira filter"),
+              esJql: z
+                .string()
+                .min(1)
+                .describe(
+                  'Desired Enhanced Search JQL, e.g. issueFunction in linkedIssuesOf("project = SHR")'
+                ),
+              groups: z
+                .array(z.string().min(1))
+                .default([])
+                .describe("Jira group names to share the filter with. Pass [] to clear group shares."),
+              projectKeys: z
+                .array(z.string().min(1))
+                .default([])
+                .describe("Jira project keys to share the filter with, e.g. MLIM, SHR. Pass [] to clear project shares."),
+              shareWithAll: z
+                .boolean()
+                .default(false)
+                .describe("If true, share with all logged-in users and ignore groups and projects"),
+              syncFilter: z
+                .boolean()
+                .default(true)
+                .describe("When true, Enhanced Search keeps the Jira filter results in sync with the ES query"),
+              originalOwnerAccountId: z
+                .string()
+                .min(1)
+                .optional()
+                .describe("Account id returned by claim. Required on apply when the original owner is not the API user."),
+            })
+          )
+          .min(1)
+          .describe("Filters to update. One entry per filter."),
       },
     },
-    async ({
-      jiraBaseUrl,
-      filterId,
-      jql,
-      filterName,
-      groupNames,
-      projectKeys,
-      shareWithAll,
-      syncFilter,
-    }) => {
+    async ({ jiraBaseUrl, dryRun, step, filters }) => {
       try {
-        const result = await updateEnhancedSearchFilter(jiraBaseUrl, filterId, {
-          jql,
-          filterName,
-          groupNames,
-          projectKeys,
-          shareWithAll,
-          syncFilter,
-        });
+        const result = await updateEnhancedSearchFilters(
+          jiraBaseUrl,
+          filters,
+          dryRun,
+          step
+        );
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         };
@@ -96,9 +103,9 @@ export function getServer(): McpServer {
   server.registerTool(
     "create_enhanced_search_filter",
     {
-      title: "Create Enhanced Search filter",
+      title: "Create Enhanced Search filters",
       description:
-        "Creates a ScriptRunner Enhanced Search filter through the Forge app. Pass jiraBaseUrl only after the user has explicitly confirmed that exact site. Resolves project keys to IDs, then creates the filter with group/project sharing (or share-with-all). The Enhanced Search JQL is stored in properties.query; the Jira filter JQL is a placeholder.",
+        "Creates one or more ScriptRunner for Jira Cloud Enhanced Search filters, owned by the API token account. Does not validate JQL. dryRun defaults to true and returns the requests it would send. A real run retries rate limits only, pauses between filters, stops after three minutes, and reports each filter as created, failed, or skipped. shareWithAll true ignores groups and projects. Pass jiraBaseUrl only after the user has explicitly confirmed that exact site.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -112,41 +119,45 @@ export function getServer(): McpServer {
           .describe(
             "Jira Cloud site the user confirmed, e.g. https://your-site.atlassian.net. Origin only, no path."
           ),
-        jql: z
-          .string()
+        dryRun: z
+          .boolean()
+          .default(true)
+          .describe("When true, return the create requests without sending them. Set false only after the user accepts a dry run."),
+        filters: z
+          .array(
+            z.object({
+              name: z.string().min(1).describe("Name of the new Jira filter"),
+              esJql: z
+                .string()
+                .min(1)
+                .describe(
+                  'Enhanced Search JQL, e.g. issueFunction in linkedIssuesOf("project = SHR")'
+                ),
+              groups: z
+                .array(z.string().min(1))
+                .default([])
+                .describe("Jira group names to share the filter with"),
+              projectKeys: z
+                .array(z.string().min(1))
+                .default([])
+                .describe("Jira project keys to share the filter with, e.g. MLIM, SHR"),
+              shareWithAll: z
+                .boolean()
+                .default(false)
+                .describe("If true, share with all logged-in users and ignore groups and projects"),
+              syncFilter: z
+                .boolean()
+                .default(true)
+                .describe("When true, Enhanced Search keeps the Jira filter results in sync with the ES query"),
+            })
+          )
           .min(1)
-          .describe(
-            'Enhanced Search JQL, e.g. issueFunction in linkedIssuesOf("project = SHR")'
-          ),
-        filterName: z.string().min(1).describe("Name of the new Jira filter"),
-        groupNames: z
-          .array(z.string().min(1))
-          .default([])
-          .describe("Jira group names to share the filter with"),
-        projectKeys: z
-          .array(z.string().min(1))
-          .default([])
-          .describe("Jira project keys to share the filter with, e.g. MLIM, SHR"),
-        shareWithAll: z
-          .boolean()
-          .default(false)
-          .describe("If true, share with all logged-in users and override groups/projects"),
-        syncFilter: z
-          .boolean()
-          .default(false)
-          .describe("Whether Enhanced Search should keep the filter in sync"),
+          .describe("Filters to create. One entry per filter."),
       },
     },
-    async ({ jiraBaseUrl, jql, filterName, groupNames, projectKeys, shareWithAll, syncFilter }) => {
+    async ({ jiraBaseUrl, dryRun, filters }) => {
       try {
-        const result = await createEnhancedSearchFilter(jiraBaseUrl, {
-          jql,
-          filterName,
-          groupNames,
-          projectKeys,
-          shareWithAll,
-          syncFilter,
-        });
+        const result = await createEnhancedSearchFilters(jiraBaseUrl, filters, dryRun);
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         };
@@ -165,7 +176,7 @@ export function getServer(): McpServer {
     {
       title: "Delete Enhanced Search filters",
       description:
-        "Deletes filters on a Jira Cloud site. Pass jiraBaseUrl only after the user has explicitly confirmed that exact site. Filters whose description starts with \"Filter managed by Enhanced Search\" or \"Filter managed by ScriptRunner\" are deleted through the Enhanced Search Forge endpoint. Any other visible filter is deleted with the Jira filter API. IDs that are missing or not visible to the API user are returned in notFound and skipped.",
+        "Deletes one or more filters. dryRun defaults to true. step \"claim\" changes Jira ownership of Enhanced Search filters to the API user and does not delete them or restore the previous owner. Native Jira filters do not need a claim. When waitForSync is true, ask the user to input their filter sync interval before step \"delete\". The default is 5 minutes. They can view or change it in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period. step \"delete\" removes a caught-up Enhanced Search filter through the Forge app and does not change the owner back. It deletes any other visible filter with the Jira filter API and does not change that filter's owner. Missing ids are returned in notFound. A real run pauses between filters, stops after three minutes, and reports each id as deleted, failed, or skipped. Deletes retry HTTP 429 only. Pass jiraBaseUrl only after the user has explicitly confirmed that exact site.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -179,15 +190,24 @@ export function getServer(): McpServer {
           .describe(
             "Jira Cloud site the user confirmed, e.g. https://your-site.atlassian.net. Origin only, no path."
           ),
+        dryRun: z
+          .boolean()
+          .default(true)
+          .describe("When true, report the step without changing filters. Set false only after the user accepts a dry run."),
+        step: z
+          .enum(["claim", "delete"])
+          .describe(
+            'claim transfers Enhanced Search filters to the API user and does not delete them. delete removes Enhanced Search filters after Enhanced Search has caught up, and deletes native Jira filters without an owner change. Ownership is not restored.'
+          ),
         filterIds: z
           .array(z.string().min(1))
           .min(1)
           .describe('Jira filter IDs to delete, e.g. ["14516", "14515"]'),
       },
     },
-    async ({ jiraBaseUrl, filterIds }) => {
+    async ({ jiraBaseUrl, dryRun, step, filterIds }) => {
       try {
-        const result = await deleteEnhancedSearchFilters(jiraBaseUrl, filterIds);
+        const result = await deleteEnhancedSearchFilters(jiraBaseUrl, filterIds, dryRun, step);
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         };

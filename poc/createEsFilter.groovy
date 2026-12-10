@@ -1,18 +1,52 @@
 import groovy.json.JsonOutput
 
+/*
+ * Bulk-create Enhanced Search filters from the ScriptRunner for Jira Cloud Script Console.
+ *
+ * UNSUPPORTED: this script drives the same calls the Enhanced Search page makes in the browser,
+ * including internal Atlassian and ScriptRunner APIs. These can change without notice, so the
+ * script may stop working at any time. Test it on one filter before every bulk run.
+ *
+ * Before you run it:
+ *   1. Check your JQL queries are valid. This script doesn't validate it.
+ *   2. Every filter is created and owned by the account whose API token you use. Use the account
+ *      that should own the filters.
+ *   3. Save that account's email and API token in Script Variables. Every ScriptRunner admin can
+ *      read Script Variables, so revoke the token when you're done.
+ *   4. Run once with DRY_RUN = true and check the log. Then set DRY_RUN = false.
+ *   5. The Script Console stops a script after a few minutes. The script stops starting new
+ *      filters after TIME_BUDGET_MS and lists the ones it skipped. Run those in a second batch.
+ */
+
 // ---------------------------------------------------------------------------
 // Inputs
 // ---------------------------------------------------------------------------
-final esJql        = 'issueFunction in linkedIssuesOf("project = SHR")'
-final filterName   = 'testCreate9'
-final groupNames   = ['Amir Test']
-final projectKeys  = ['MLIM', 'SHR']
-final shareWithAll = false // If true, this will override groups and projects
-final syncFilter   = false
+final DRY_RUN = true // true: only logs what would be created. Set to false to create the filters.
+
+// One entry per filter to create.
+// shareWithAll: true shares the filter with all logged-in users, and ignores the listed groups and projects.
+// syncFilter: true keeps the Jira filter's results in sync with the ES query.
+final filtersToCreate = [
+    [
+        name        : 'testCreate9',
+        esJql       : 'issueFunction in linkedIssuesOf("project = SHR")',
+        groups      : ['Amir Test'],
+        projectKeys : ['MLIM', 'SHR'],
+        shareWithAll: false,
+        syncFilter  : true,
+    ],
+]
 
 final SITE      = baseUrl
 final EMAIL     = MLIM_EMAIL     // Save in Script Variables
 final API_TOKEN = MLIM_API_TOKEN
+
+// Rate limiting and run time
+final MAX_RETRIES              = 4       // Retries after a rate limit (HTTP 429), or a server error on read-only calls
+final BASE_BACKOFF_MS          = 2_000L  // Doubles on each retry unless Jira sends Retry-After
+final MAX_BACKOFF_MS           = 30_000L
+final PAUSE_BETWEEN_FILTERS_MS = 1_000L
+final TIME_BUDGET_MS           = 180_000L // Stop starting new filters after this long
 
 // ---------------------------------------------------------------------------
 
@@ -21,8 +55,63 @@ final PAGE_TYPE                       = "jira:globalPage"
 final INVOKE_EXTENSION_PQ_HASH        = "17357ad13472c97d7073c2a1eb4b600d98011b17893ba0a316e9e5de283bfc82"
 final INVOKE_EXTENSION_OPERATION_NAME = "useInvokeExtensionRelayMutation"
 final CLIENT_KEY_PATH                 = "/sr-dispatcher/jira/frontend-context/jql-search"
+final ES_FILTERS_PATH                 = "/sr-dispatcher/jira/token/enhanced-search-filters"
 
-final CLOUD_ID = get("${baseUrl}/_edge/tenant_info").asObject(Map).body['cloudId']
+final startedAt = System.currentTimeMillis()
+
+// ---------------------------------------------------------------------------
+// HTTP helpers: fail loudly, back off on rate limits
+// ---------------------------------------------------------------------------
+
+// A 200 response from GraphQL can still carry errors. Use their status code if they have one.
+def errorStatus = { Object body ->
+    if (!(body instanceof Map) || !body['errors']) return null
+    def errors = body['errors']
+    def first = errors instanceof List ? errors[0] : null
+    def code = first instanceof Map ? first['extensions']?['statusCode'] : null
+    (code ?: 400) as Integer
+}
+
+// Converts an HTTP response into the [status, body, retryAfter] map that withRetry expects.
+def fromHttp = { resp ->
+    [status: resp.status, body: resp.body, retryAfter: resp.headers?.getFirst('Retry-After')]
+}
+
+// Runs `call` and retries the statuses in `retryOn` with exponential backoff.
+// Only retry a create on 429: a 5xx can mean the filter was created anyway, and retrying would
+// create a duplicate.
+def withRetry = { String step, Set<Integer> retryOn, Closure<Map> call ->
+    for (int attempt = 0; ; attempt++) {
+        Map result = call()
+        Integer status = result.status as Integer
+        if (status < 300) status = errorStatus(result.body) ?: status
+        if (status < 300) return result.body
+
+        boolean retryable = status in retryOn || (500 in retryOn && status >= 500)
+        if (!retryable || attempt >= MAX_RETRIES) {
+            throw new RuntimeException("${step} failed (HTTP ${status}): ${result.body}")
+        }
+        String retryAfter = result.retryAfter
+        long waitMs = retryAfter?.isNumber() ? (retryAfter as long) * 1000L
+                                             : Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * (1L << attempt))
+        waitMs += new Random().nextInt(500) // jitter
+        logger.warn("${step}: HTTP ${status}, retrying in ${waitMs} ms (attempt ${attempt + 1} of ${MAX_RETRIES})")
+        Thread.sleep(waitMs)
+    }
+}
+
+final RETRY_READ  = [429, 500] as Set<Integer> // 500 here means any 5xx
+final RETRY_WRITE = [429] as Set<Integer>
+
+// ---------------------------------------------------------------------------
+// Set up the Enhanced Search page context
+// ---------------------------------------------------------------------------
+
+final tenantInfo = withRetry("Get cloud ID", RETRY_READ) {
+    fromHttp(get("${SITE}/_edge/tenant_info").asObject(Map))
+}
+final CLOUD_ID = tenantInfo['cloudId']
+
 final JIRA_CONTEXTS_QUERY = [
     operationName: "retrieveJiraContexts",
     query        : '''query retrieveJiraContexts($cloudIds:[ID!], $contextIds:[ID!]!, $type:String!) {
@@ -44,14 +133,19 @@ final JIRA_CONTEXTS_QUERY = [
     ]
 ]
 
-final contextsResponse = post("${baseUrl}/gateway/api/graphql")
-    .basicAuth(EMAIL, API_TOKEN)
-    .header("Content-Type", "application/json")
-    .body(JIRA_CONTEXTS_QUERY)
-    .asObject(Map).body
+final contextsResponse = withRetry("Get Jira extension contexts", RETRY_READ) {
+    fromHttp(post("${SITE}/gateway/api/graphql")
+        .basicAuth(EMAIL, API_TOKEN)
+        .header("Content-Type", "application/json")
+        .body(JIRA_CONTEXTS_QUERY)
+        .asObject(Map))
+}
 final tenantContexts     = contextsResponse['data']?['tenantContexts'] as List
 final extensionContexts  = contextsResponse['data']?['extensionContexts'] as List
-final esExtensionContext = extensionContexts[0]?['extensionsByType']?.find { it['appId'] == APP_ID && it['type'] == PAGE_TYPE }
+final esExtensionContext = extensionContexts?[0]?['extensionsByType']?.find { it['appId'] == APP_ID && it['type'] == PAGE_TYPE }
+if (!esExtensionContext) {
+    throw new RuntimeException("ScriptRunner for Jira Cloud isn't installed on ${SITE}, or ${EMAIL} can't access it")
+}
 
 final String WORKSPACE_ID        = tenantContexts[0]?['activationIdByProduct']['active']
 final String ENV_ID              = esExtensionContext['environmentId']
@@ -62,25 +156,30 @@ final String APP_VERSION         = esExtensionContext['appVersion']
 final String INSTALLATION_ID     = esExtensionContext['installationId']
 final String INSTALLATION_REGION = esExtensionContext['remoteInstallationRegion']
 
-final TOKEN = post("${SITE}/rest/internal/2/forge/context/token")
-    .basicAuth(MLIM_EMAIL, MLIM_API_TOKEN)
-    .header('Content-Type', 'application/json')
-    .header('Accept', 'application/json')
-    .header('X-Atlassian-Token', 'no-check')
-    .body([
-        extension        : esExtensionContext,
-        extensionData  : [
-            "type": PAGE_TYPE,
-            "jira": ["isNewNavigation": true]
-        ],
-        useWorkspaceAri: true
-    ])
-    .asObject(Map).body['token'] as String
+final tokenResponse = withRetry("Get Forge context token", RETRY_READ) {
+    fromHttp(post("${SITE}/rest/internal/2/forge/context/token")
+        .basicAuth(EMAIL, API_TOKEN)
+        .header('Content-Type', 'application/json')
+        .header('Accept', 'application/json')
+        .header('X-Atlassian-Token', 'no-check')
+        .body([
+            extension      : esExtensionContext,
+            extensionData  : [
+                "type": PAGE_TYPE,
+                "jira": ["isNewNavigation": true]
+            ],
+            useWorkspaceAri: true
+        ])
+        .asObject(Map))
+}
+final TOKEN = tokenResponse['token'] as String
 
 def CLIENT_KEY = ''
 def invokeExtension
-invokeExtension = { String path, String method, Map additionalHeaders = [:], Map body = [:] ->
-    if (!CLIENT_KEY && path != CLIENT_KEY_PATH) CLIENT_KEY = invokeExtension(CLIENT_KEY_PATH, "GET")?['clientKey']
+invokeExtension = { String path, String method, Set<Integer> retryOn, Map additionalHeaders = [:], Map body = [:] ->
+    if (!CLIENT_KEY && path != CLIENT_KEY_PATH) {
+        CLIENT_KEY = invokeExtension(CLIENT_KEY_PATH, "GET", RETRY_READ)?['clientKey']
+    }
 
     def query = [
         operationName: INVOKE_EXTENSION_OPERATION_NAME,
@@ -117,44 +216,102 @@ invokeExtension = { String path, String method, Map additionalHeaders = [:], Map
             ]
         ]
     ]
-    
+
     if (CLIENT_KEY) query['variables']['input']['payload']['call']['headers']['clientKey'] = CLIENT_KEY
     if (body) query['variables']['input']['payload']['call']['body'] = body
 
-    def invokeExtensionResponse = post("${SITE}/gateway/api/graphql/pq/${INVOKE_EXTENSION_PQ_HASH}")
-        .queryString("operation", INVOKE_EXTENSION_OPERATION_NAME)
-        .basicAuth(EMAIL, API_TOKEN)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(JsonOutput.toJson(query))
-        .asObject(Map)
-    
-    return invokeExtensionResponse.body['data']['invokeExtension']['response']?['body']?['payload']?['body']
+    withRetry("${method} ${path}", retryOn) {
+        def resp = post("${SITE}/gateway/api/graphql/pq/${INVOKE_EXTENSION_PQ_HASH}")
+            .queryString("operation", INVOKE_EXTENSION_OPERATION_NAME)
+            .basicAuth(EMAIL, API_TOKEN)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .body(JsonOutput.toJson(query))
+            .asObject(Map)
+
+        def outer = fromHttp(resp)
+        Integer outerStatus = outer.status < 300 ? (errorStatus(outer.body) ?: outer.status) : outer.status
+        if (outerStatus >= 300) return outer + [status: outerStatus]
+
+        // The GraphQL call worked. Now check what ScriptRunner returned inside it.
+        def invocation = outer.body['data']?['invokeExtension']
+        Integer invocationError = errorStatus(invocation)
+        if (invocation == null || invocationError) {
+            return [status: invocationError ?: 500, body: invocation ?: outer.body]
+        }
+        def payload = invocation['response']?['body']?['payload']
+        Integer innerStatus = (payload?['status'] ?: payload?['statusCode'] ?: 200) as Integer
+        [status: innerStatus, body: payload?['body']]
+    }
 }
 
-def projectIds = projectKeys.collate(50).collectMany { List<String> keyBatch ->
-    def values = get("${SITE}/rest/api/3/project/search")
-        .basicAuth(EMAIL, API_TOKEN)
-        .queryString('keys', keyBatch)
-        .queryString('maxResults', 50)
-        .asObject(Map)
-        .body['values'] as List<Map>
-    values.collect { it['id'] }
+// ---------------------------------------------------------------------------
+// Create the filters
+// ---------------------------------------------------------------------------
+
+def lookUpProjectIds = { List<String> projectKeys ->
+    (projectKeys ?: []).collate(50).collectMany { List<String> keyBatch ->
+        def page = withRetry("Look up projects ${keyBatch}", RETRY_READ) {
+            fromHttp(get("${SITE}/rest/api/3/project/search")
+                .basicAuth(EMAIL, API_TOKEN)
+                .queryString('keys', keyBatch)
+                .queryString('maxResults', 50)
+                .asObject(Map))
+        }
+        (page['values'] as List<Map>).collect { it['id'] }
+    }
 }
 
-def newEsFilterBody = [
-    filter    : [
-        jql         : "created > 3000-12-12",
-        name        : filterName,
-        groups      : groupNames,
-        projects    : projectIds,
-        shareWithAll: shareWithAll,
-    ],
-    properties: [
-        query     : esJql,
-        syncDate  : new Date().time,
-        syncFilter: syncFilter,
-    ]
+def created = []
+def failed  = []
+def skipped = []
+
+logger.info("${DRY_RUN ? 'DRY RUN: ' : ''}${filtersToCreate.size()} filter(s) to create on ${SITE} as ${EMAIL}")
+
+filtersToCreate.eachWithIndex { Map f, int i ->
+    if (System.currentTimeMillis() - startedAt > TIME_BUDGET_MS) {
+        skipped << f.name
+        return
+    }
+    if (i > 0) Thread.sleep(PAUSE_BETWEEN_FILTERS_MS)
+
+    try {
+        def newEsFilterBody = [
+            filter    : [
+                jql         : "created > 3000-12-12", // Placeholder. The ES sync replaces the results.
+                name        : f.name,
+                groups      : f.groups ?: [],
+                projects    : lookUpProjectIds(f.projectKeys as List<String>),
+                shareWithAll: f.shareWithAll ?: false,
+            ],
+            properties: [
+                query     : f.esJql,
+                syncDate  : new Date().time,
+                syncFilter: f.syncFilter,
+            ]
+        ]
+
+        if (DRY_RUN) {
+            logger.info("DRY RUN: would create '${f.name}': ${JsonOutput.toJson(newEsFilterBody)}")
+            created << f.name
+            return
+        }
+
+        def jiraFilter = invokeExtension(ES_FILTERS_PATH, "POST", RETRY_WRITE, [:], newEsFilterBody)
+        logger.info("Created '${f.name}' (Jira filter ID ${jiraFilter?['id']})")
+        created << "${f.name} (ID ${jiraFilter?['id']})"
+    } catch (Exception e) {
+        logger.error("Failed to create '${f.name}': ${e.message}")
+        failed << "${f.name}: ${e.message}"
+    }
+}
+
+def summary = [
+    dryRun : DRY_RUN,
+    created: created,
+    failed : failed,
+    skippedForTime: skipped,
 ]
-
-invokeExtension("/sr-dispatcher/jira/token/enhanced-search-filters", "POST", [:], newEsFilterBody)
+logger.info("Summary: ${JsonOutput.prettyPrint(JsonOutput.toJson(summary))}")
+if (skipped) logger.warn("Ran out of time. Run these again in a new batch: ${skipped}")
+return summary

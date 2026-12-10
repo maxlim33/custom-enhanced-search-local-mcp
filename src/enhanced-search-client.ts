@@ -5,6 +5,14 @@ const INVOKE_EXTENSION_PQ_HASH =
 const INVOKE_EXTENSION_OPERATION_NAME = "useInvokeExtensionRelayMutation";
 const CLIENT_KEY_PATH = "/sr-dispatcher/jira/frontend-context/jql-search";
 const PLACEHOLDER_FILTER_JQL = "created > 3000-12-12";
+const ES_FILTERS_PATH = "/sr-dispatcher/jira/token/enhanced-search-filters";
+const MAX_RETRIES = 4;
+const BASE_BACKOFF_MS = 2_000;
+const MAX_BACKOFF_MS = 30_000;
+const PAUSE_BETWEEN_FILTERS_MS = 1_000;
+const TIME_BUDGET_MS = 180_000;
+const RETRY_READ = new Set([429, 500]);
+const RETRY_WRITE = new Set([429]);
 const PROJECT_SEARCH_PAGE_SIZE = 50;
 const FILTER_SEARCH_PAGE_SIZE = 100;
 const ES_DESCRIPTION_PREFIXES = [
@@ -76,29 +84,6 @@ interface OwnEsFilter {
   totalIssuesFetchedLastSync?: unknown;
 }
 
-interface SharedEsFilter {
-  filter?: { id?: string | number; name?: string };
-  properties?: {
-    jqlQuery?: unknown;
-    syncDate?: unknown;
-    handlersOver25Seconds?: unknown;
-    lastSyncSearchDuration?: unknown;
-    rhsValuesExceeded?: unknown;
-    syncFilter?: unknown;
-    totalIssuesFetchedLastSync?: unknown;
-  };
-}
-
-interface SharedFiltersPage {
-  filters?: SharedEsFilter[];
-  page?: {
-    startAt?: number;
-    total?: number;
-    pageSize?: number;
-    isLast?: boolean;
-  };
-}
-
 interface FilterSnapshot {
   filter: { jql: unknown; name: unknown };
   properties: Record<string, unknown>;
@@ -109,44 +94,55 @@ interface ProjectSearchPage {
   isLast?: boolean;
 }
 
-export interface UpdateEnhancedSearchFilterInput {
-  jql: string;
-  filterName: string;
-  groupNames: string[];
-  projectKeys: string[];
-  shareWithAll: boolean;
-  syncFilter: boolean;
-}
-
-export interface UpdateEnhancedSearchFilterResult {
-  jiraBaseUrl: string;
+export interface FilterToUpdate {
   filterId: string;
   name: string;
-  jql: string;
-  groupNames: string[];
+  esJql: string;
+  groups: string[];
   projectKeys: string[];
   shareWithAll: boolean;
   syncFilter: boolean;
+  originalOwnerAccountId?: string;
 }
 
-export interface CreateEnhancedSearchFilterInput {
-  jql: string;
-  filterName: string;
-  groupNames: string[];
-  projectKeys: string[];
-  shareWithAll: boolean;
-  syncFilter: boolean;
-}
+export type UpdateStep = "claim" | "apply";
 
-export interface CreateEnhancedSearchFilterResult {
-  jiraBaseUrl: string;
+export interface ClaimedFilter {
+  filterId: string;
   name: string;
-  jql: string;
-  groupNames: string[];
+  originalOwnerAccountId: string;
+  alreadyOwned: boolean;
+}
+
+export interface UpdateEnhancedSearchFiltersResult {
+  jiraBaseUrl: string;
+  dryRun: boolean;
+  step: UpdateStep;
+  claimed: ClaimedFilter[];
+  updated: string[];
+  restored: string[];
+  failed: string[];
+  skippedForTime: string[];
+  planned?: unknown[];
+  waitForSync: boolean;
+}
+
+export interface FilterToCreate {
+  name: string;
+  esJql: string;
+  groups: string[];
   projectKeys: string[];
   shareWithAll: boolean;
   syncFilter: boolean;
-  created: unknown;
+}
+
+export interface CreateEnhancedSearchFiltersResult {
+  jiraBaseUrl: string;
+  dryRun: boolean;
+  created: string[];
+  failed: string[];
+  skippedForTime: string[];
+  planned?: unknown[];
 }
 
 export interface DeletedFilter {
@@ -155,11 +151,26 @@ export interface DeletedFilter {
   owner: string;
 }
 
+export type DeleteStep = "claim" | "delete";
+
 export interface DeleteEnhancedSearchFiltersResult {
   jiraBaseUrl: string;
+  dryRun: boolean;
+  step: DeleteStep;
+  claimed: ClaimedFilter[];
+  nativeFilters: DeletedFilter[];
   deletedEnhancedSearch: DeletedFilter[];
   deletedJira: DeletedFilter[];
+  failed: string[];
+  skippedForTime: string[];
   notFound: string[];
+  planned?: Array<{
+    id: string;
+    name: string;
+    action: "claim" | "already-owned" | "delete-enhanced-search" | "delete-jira";
+    originalOwnerAccountId?: string;
+  }>;
+  waitForSync: boolean;
 }
 
 function requireEnv(name: string): string {
@@ -209,10 +220,33 @@ function orNull(value: unknown): unknown {
   return value === undefined ? null : value;
 }
 
-async function requestJson<T>(
-  url: string,
-  init: RequestInit = {}
-): Promise<T> {
+interface AttemptResult {
+  status: number;
+  body: unknown;
+  retryAfter: string | null;
+}
+
+function graphqlErrorStatus(body: unknown): number | null {
+  if (!body || typeof body !== "object" || !("errors" in body)) {
+    return null;
+  }
+  const errors = (body as { errors?: unknown }).errors;
+  if (!errors) {
+    return null;
+  }
+  const first = Array.isArray(errors) ? errors[0] : undefined;
+  const code =
+    first && typeof first === "object"
+      ? (first as { extensions?: { statusCode?: unknown } }).extensions?.statusCode
+      : undefined;
+  return typeof code === "number" ? code : 400;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function requestRaw(url: string, init: RequestInit = {}): Promise<AttemptResult> {
   const headers = new Headers(init.headers);
   if (!headers.has("Authorization")) {
     headers.set("Authorization", basicAuthHeader());
@@ -226,42 +260,70 @@ async function requestJson<T>(
 
   const res = await fetch(url, { ...init, headers });
   const text = await res.text();
-  if (!res.ok) {
-    throw new Error(
-      `Request failed: ${init.method ?? "GET"} ${url} -> ${res.status} ${res.statusText} - ${text.slice(0, 800)}`
-    );
+  let body: unknown = null;
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = text;
+    }
   }
-  if (!text) {
-    return null as T;
+  return { status: res.status, body, retryAfter: res.headers.get("Retry-After") };
+}
+
+async function withRetry<T>(
+  step: string,
+  retryOn: Set<number>,
+  call: () => Promise<AttemptResult>
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    const result = await call();
+    let status = result.status;
+    if (status < 300) {
+      status = graphqlErrorStatus(result.body) ?? status;
+    }
+    if (status < 300) {
+      return result.body as T;
+    }
+
+    const retryable = retryOn.has(status) || (retryOn.has(500) && status >= 500);
+    if (!retryable || attempt >= MAX_RETRIES) {
+      throw new Error(`${step} failed (HTTP ${status}): ${preview(result.body)}`);
+    }
+
+    const retryAfter = result.retryAfter;
+    let waitMs =
+      retryAfter && /^\d+$/.test(retryAfter)
+        ? Number(retryAfter) * 1000
+        : Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** attempt);
+    waitMs += Math.floor(Math.random() * 500);
+    await sleep(waitMs);
   }
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error(
-      `Expected JSON from ${init.method ?? "GET"} ${url}, got: ${text.slice(0, 500)}`
-    );
-  }
+}
+
+async function requestJson<T>(
+  url: string,
+  init: RequestInit = {},
+  retryOn?: Set<number>
+): Promise<T> {
+  const method = (init.method ?? "GET").toUpperCase();
+  const policy = retryOn ?? (method === "GET" || method === "HEAD" ? RETRY_READ : RETRY_WRITE);
+  return withRetry(`${method} ${url}`, policy, () => requestRaw(url, init));
 }
 
 async function postGraphql<T>(
   url: string,
   body: unknown,
-  extraHeaders?: HeadersInit
+  extraHeaders?: HeadersInit,
+  retryOn: Set<number> = RETRY_READ
 ): Promise<T> {
-  const response = await requestJson<T>(url, {
-    method: "POST",
-    headers: extraHeaders,
-    body: JSON.stringify(body),
-  });
-  if (response && typeof response === "object" && "errors" in response) {
-    const errors = (response as { errors?: unknown }).errors;
-    if (Array.isArray(errors) && errors.length > 0) {
-      throw new Error(
-        `GraphQL error from ${url}: ${errors.map((error) => preview(error)).join("; ")}`
-      );
-    }
-  }
-  return response;
+  return withRetry(`POST ${url}`, retryOn, () =>
+    requestRaw(url, {
+      method: "POST",
+      headers: extraHeaders,
+      body: JSON.stringify(body),
+    })
+  );
 }
 
 function parseMaybeJson(value: unknown): unknown {
@@ -280,49 +342,6 @@ function parseMaybeJson(value: unknown): unknown {
   } catch {
     return value;
   }
-}
-
-function unwrapInvokeBody(data: unknown, method: string, path: string): unknown {
-  if (!data || typeof data !== "object") {
-    throw new Error(
-      `Forge ${method} ${path} returned no data: ${preview(data)}`
-    );
-  }
-
-  const invoke = (
-    data as {
-      data?: {
-        invokeExtension?: {
-          success?: boolean;
-          errors?: unknown;
-          response?: { statusCode?: number; status?: number; body?: unknown };
-        };
-      };
-    }
-  ).data?.invokeExtension;
-  if (!invoke) {
-    throw new Error(
-      `Forge ${method} ${path} returned no invokeExtension payload: ${preview(data)}`
-    );
-  }
-  if (invoke.success === false) {
-    throw new Error(
-      `Forge ${method} ${path} failed: ${preview(invoke.errors ?? invoke)}`
-    );
-  }
-
-  const response = invoke.response ?? {};
-  const statusCode = response.statusCode ?? response.status;
-  let body = parseMaybeJson(response.body);
-  if (body && typeof body === "object" && "payload" in body) {
-    body = parseMaybeJson((body as { payload?: { body?: unknown } }).payload?.body);
-  }
-  if (typeof statusCode === "number" && statusCode >= 400) {
-    throw new Error(
-      `Forge ${method} ${path} failed (${statusCode}): ${preview(body)}`
-    );
-  }
-  return body;
 }
 
 class ForgeEsClient {
@@ -398,7 +417,14 @@ class ForgeEsClient {
     );
   }
 
-  async invoke<T>(path: string, method: string, body?: unknown): Promise<T> {
+  async invoke<T>(
+    path: string,
+    method: string,
+    body?: unknown,
+    retryOn?: Set<number>
+  ): Promise<T> {
+    const httpMethod = method.toUpperCase();
+    const policy = retryOn ?? (httpMethod === "GET" ? RETRY_READ : RETRY_WRITE);
     if (!this.clientKey && path !== CLIENT_KEY_PATH) {
       await this.loadClientKey();
     }
@@ -420,44 +446,81 @@ class ForgeEsClient {
       `${this.baseUrl}/gateway/api/graphql/pq/${INVOKE_EXTENSION_PQ_HASH}`
     );
     url.searchParams.set("operation", INVOKE_EXTENSION_OPERATION_NAME);
-
-    let response: unknown;
-    try {
-      response = await postGraphql(url.toString(), {
-        operationName: INVOKE_EXTENSION_OPERATION_NAME,
-        variables: {
-          input: {
-            contextIds: [
-              `ari:cloud:jira:${this.cloudId}:workspace/${this.workspaceId}`,
-            ],
-            extensionId: this.extension.id,
-            payload: {
-              call,
-              context: {
-                cloudId: this.cloudId,
-                localId: this.extension.id,
-                environmentId: this.extension.environmentId,
-                environmentType: this.extension.environmentType,
-                moduleKey: this.extension.key,
-                siteUrl: this.baseUrl,
-                appVersion: this.extension.appVersion,
-                extension: {
-                  type: PAGE_TYPE,
-                  jira: { isNewNavigation: true },
-                },
+    const query = {
+      operationName: INVOKE_EXTENSION_OPERATION_NAME,
+      variables: {
+        input: {
+          contextIds: [
+            `ari:cloud:jira:${this.cloudId}:workspace/${this.workspaceId}`,
+          ],
+          extensionId: this.extension.id,
+          payload: {
+            call,
+            context: {
+              cloudId: this.cloudId,
+              localId: this.extension.id,
+              environmentId: this.extension.environmentId,
+              environmentType: this.extension.environmentType,
+              moduleKey: this.extension.key,
+              siteUrl: this.baseUrl,
+              appVersion: this.extension.appVersion,
+              extension: {
+                type: PAGE_TYPE,
+                jira: { isNewNavigation: true },
               },
-              contextToken: this.contextToken,
             },
-            entryPoint: "resolver",
+            contextToken: this.contextToken,
           },
+          entryPoint: "resolver",
         },
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`Forge ${method} ${path} failed: ${message}`);
-    }
+      },
+    };
 
-    return unwrapInvokeBody(response, method, path) as T;
+    return withRetry(`${httpMethod} ${path}`, policy, async () => {
+      const outer = await requestRaw(url.toString(), {
+        method: "POST",
+        body: JSON.stringify(query),
+      });
+      let outerStatus = outer.status;
+      if (outerStatus < 300) {
+        outerStatus = graphqlErrorStatus(outer.body) ?? outerStatus;
+      }
+      if (outerStatus >= 300) {
+        return { ...outer, status: outerStatus };
+      }
+
+      const invocation = (
+        outer.body as {
+          data?: { invokeExtension?: unknown };
+        }
+      ).data?.invokeExtension;
+      const invocationError = graphqlErrorStatus(invocation);
+      if (invocation == null || invocationError) {
+        return {
+          status: invocationError ?? 500,
+          body: invocation ?? outer.body,
+          retryAfter: null,
+        };
+      }
+
+      const response = (
+        invocation as { response?: { body?: unknown } }
+      ).response;
+      let payload = parseMaybeJson(response?.body);
+      if (payload && typeof payload === "object" && "payload" in payload) {
+        payload = (payload as { payload?: unknown }).payload;
+      }
+      const payloadRecord =
+        payload && typeof payload === "object"
+          ? (payload as { status?: unknown; statusCode?: unknown; body?: unknown })
+          : {};
+      const innerStatus = Number(payloadRecord.status ?? payloadRecord.statusCode ?? 200);
+      return {
+        status: Number.isFinite(innerStatus) ? innerStatus : 200,
+        body: parseMaybeJson(payloadRecord.body),
+        retryAfter: null,
+      };
+    });
   }
 
   private async loadClientKey(): Promise<void> {
@@ -579,71 +642,29 @@ function filterSnapshot(
   };
 }
 
-async function oldFilterFromOwner(
-  forge: ForgeEsClient,
-  filterId: string,
-  filterName: string
-): Promise<FilterSnapshot> {
-  const ownEsFilters = await forge.invoke<unknown>(
-    "/sr-dispatcher/jira/token/enhanced-search-filters",
-    "GET"
-  );
+async function loadOwnEsFilters(forge: ForgeEsClient): Promise<OwnEsFilter[]> {
+  const ownEsFilters = await forge.invoke<unknown>(ES_FILTERS_PATH, "GET");
   if (!Array.isArray(ownEsFilters)) {
     throw new Error(
       `Expected a list of owned Enhanced Search filters, got: ${preview(ownEsFilters)}`
     );
   }
+  return ownEsFilters as OwnEsFilter[];
+}
 
-  const current = (ownEsFilters as OwnEsFilter[]).find(
-    (filter) => String(filter.id) === filterId
-  );
+function oldFilterFromOwner(
+  ownEsFilters: OwnEsFilter[],
+  filterId: string,
+  filterName: string
+): FilterSnapshot {
+  const current = ownEsFilters.find((filter) => String(filter.id) === filterId);
   if (!current) {
     throw new Error(
-      `Enhanced Search filter ${filterId} was not found in filters owned by the API user.`
+      `Enhanced Search has not caught up for filter ${filterId}. It is not in the API user's own Enhanced Search filters yet. Ask the user for their filter sync interval. The default is 5 minutes. They can view or change it in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period. Wait at least that long, then run apply again.`
     );
   }
 
   return filterSnapshot(current.jqlQuery, filterName, current);
-}
-
-async function oldFilterFromShared(
-  forge: ForgeEsClient,
-  filterId: string
-): Promise<FilterSnapshot> {
-  let startAt = 0;
-  for (;;) {
-    const sharedPage = await forge.invoke<SharedFiltersPage>(
-      `/sr-dispatcher/jira/token/shared-filters?startAt=${startAt}`,
-      "GET"
-    );
-    if (!sharedPage?.page) {
-      throw new Error(
-        `Shared Enhanced Search filters response did not include page info: ${preview(sharedPage)}`
-      );
-    }
-
-    const current = (sharedPage.filters ?? []).find(
-      (filter) => String(filter.filter?.id) === filterId
-    );
-    if (current) {
-      const properties = current.properties ?? {};
-      return filterSnapshot(properties.jqlQuery, current.filter?.name, properties);
-    }
-
-    const pageSize = Number(sharedPage.page.pageSize ?? 0);
-    const total = Number(sharedPage.page.total ?? 0);
-    if (sharedPage.page.isLast || pageSize <= 0) {
-      break;
-    }
-    startAt += pageSize;
-    if (startAt >= total) {
-      break;
-    }
-  }
-
-  throw new Error(
-    `Enhanced Search filter ${filterId} was not found in filters shared with the API user.`
-  );
 }
 
 function descriptionText(description: unknown): string {
@@ -737,163 +758,352 @@ function describeDeleted(filter: JiraFilter): DeletedFilter {
   };
 }
 
-export async function updateEnhancedSearchFilter(
+export async function updateEnhancedSearchFilters(
   jiraBaseUrl: string,
-  filterId: string,
-  input: UpdateEnhancedSearchFilterInput
-): Promise<UpdateEnhancedSearchFilterResult> {
+  filters: FilterToUpdate[],
+  dryRun: boolean,
+  step: UpdateStep
+): Promise<UpdateEnhancedSearchFiltersResult> {
+  if (filters.length === 0) {
+    throw new Error("No filters were provided to update.");
+  }
+
   const baseUrl = normalizeJiraBaseUrl(jiraBaseUrl);
   const accountId = await getAccountId(baseUrl);
-  const currentFilter = await getJiraFilter(baseUrl, filterId);
-  if (!currentFilter.owner?.accountId) {
-    throw new Error(`Filter ${filterId} did not include an owner accountId.`);
-  }
-  const originalOwnerAccountId = currentFilter.owner.accountId;
-  const ownershipTransferred = originalOwnerAccountId !== accountId;
-  const projectIds = await resolveProjectIds(baseUrl, input.projectKeys);
-  const forge = await ForgeEsClient.connect(baseUrl);
+  const startedAt = Date.now();
+  const forge = step === "apply" ? await ForgeEsClient.connect(baseUrl) : undefined;
+  const ownEsFilters = forge ? await loadOwnEsFilters(forge) : [];
+  const claimed: ClaimedFilter[] = [];
+  const updated: string[] = [];
+  const restored: string[] = [];
+  const failed: string[] = [];
+  const skippedForTime: string[] = [];
+  const planned: unknown[] = [];
 
-  if (ownershipTransferred) {
-    await setFilterOwner(baseUrl, filterId, accountId);
-  }
+  for (let i = 0; i < filters.length; i++) {
+    const filter = filters[i];
+    if (!filter) {
+      continue;
+    }
+    if (Date.now() - startedAt > TIME_BUDGET_MS) {
+      skippedForTime.push(filter.filterId);
+      continue;
+    }
+    if (i > 0) {
+      await sleep(PAUSE_BETWEEN_FILTERS_MS);
+    }
 
-  try {
-    // Branch on the owner from the GET. A filter that was shared stays on the
-    // shared-filters payload even after the temporary Jira owner change.
-    const oldFilter =
-      originalOwnerAccountId === accountId
-        ? await oldFilterFromOwner(forge, filterId, currentFilter.name)
-        : await oldFilterFromShared(forge, filterId);
+    try {
+      const currentFilter = await getJiraFilter(baseUrl, filter.filterId);
+      const currentOwnerAccountId = currentFilter.owner?.accountId;
+      if (!currentOwnerAccountId) {
+        throw new Error(`Filter ${filter.filterId} did not include an owner accountId.`);
+      }
 
-    await forge.invoke(
-      `/sr-dispatcher/jira/token/enhanced-search-filters/${encodeURIComponent(filterId)}`,
-      "PUT",
-      {
+      if (step === "claim") {
+        const alreadyOwned = currentOwnerAccountId === accountId;
+        const claimedFilter = {
+          filterId: filter.filterId,
+          name: currentFilter.name,
+          originalOwnerAccountId: currentOwnerAccountId,
+          alreadyOwned,
+        };
+        if (dryRun) {
+          planned.push({
+            action: alreadyOwned ? "already-owned" : "claim",
+            ...claimedFilter,
+          });
+        } else if (!alreadyOwned) {
+          await setFilterOwner(baseUrl, filter.filterId, accountId);
+        }
+        claimed.push(claimedFilter);
+        continue;
+      }
+
+      if (currentOwnerAccountId !== accountId) {
+        throw new Error(
+          `Filter ${filter.filterId} is owned by ${currentOwnerAccountId}. Run step "claim", ask the user for their filter sync interval (the default is 5 minutes; they can change it in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period), wait at least that long, then run "apply" with originalOwnerAccountId.`
+        );
+      }
+
+      const originalOwnerAccountId = filter.originalOwnerAccountId ?? accountId;
+      const oldFilter = oldFilterFromOwner(ownEsFilters, filter.filterId, currentFilter.name);
+      const newEsFilterBody = {
         newFilter: {
           filter: {
             jql: PLACEHOLDER_FILTER_JQL,
-            name: input.filterName,
-            groups: input.groupNames,
-            projects: projectIds,
-            shareWithAll: input.shareWithAll,
+            name: filter.name,
+            groups: filter.groups,
+            projects: await resolveProjectIds(baseUrl, filter.projectKeys),
+            shareWithAll: filter.shareWithAll,
           },
           properties: {
-            query: input.jql,
+            query: filter.esJql,
             syncDate: Date.now(),
-            syncFilter: input.syncFilter,
+            syncFilter: filter.syncFilter,
           },
         },
         oldFilter,
-      }
-    );
+      };
 
-    return {
-      jiraBaseUrl: baseUrl,
-      filterId,
-      name: input.filterName,
-      jql: input.jql,
-      groupNames: input.groupNames,
-      projectKeys: input.projectKeys,
-      shareWithAll: input.shareWithAll,
-      syncFilter: input.syncFilter,
-    };
-  } finally {
-    if (ownershipTransferred) {
-      await setFilterOwner(baseUrl, filterId, originalOwnerAccountId);
+      if (dryRun) {
+        planned.push({ filterId: filter.filterId, ...newEsFilterBody });
+        updated.push(filter.filterId);
+        continue;
+      }
+
+      await forge!.invoke(
+        `${ES_FILTERS_PATH}/${encodeURIComponent(filter.filterId)}`,
+        "PUT",
+        newEsFilterBody,
+        RETRY_WRITE
+      );
+      updated.push(`${filter.filterId} "${filter.name}"`);
+
+      if (originalOwnerAccountId !== accountId) {
+        try {
+          await setFilterOwner(baseUrl, filter.filterId, originalOwnerAccountId);
+          restored.push(filter.filterId);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          failed.push(
+            `${filter.filterId}: updated, but restoring owner ${originalOwnerAccountId} failed: ${message}`
+          );
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      failed.push(`${filter.filterId}: ${message}`);
     }
   }
-}
-
-export async function createEnhancedSearchFilter(
-  jiraBaseUrl: string,
-  input: CreateEnhancedSearchFilterInput
-): Promise<CreateEnhancedSearchFilterResult> {
-  const baseUrl = normalizeJiraBaseUrl(jiraBaseUrl);
-  const projectIds = await resolveProjectIds(baseUrl, input.projectKeys);
-  const forge = await ForgeEsClient.connect(baseUrl);
-
-  const created = await forge.invoke(
-    "/sr-dispatcher/jira/token/enhanced-search-filters",
-    "POST",
-    {
-      filter: {
-        jql: PLACEHOLDER_FILTER_JQL,
-        name: input.filterName,
-        groups: input.groupNames,
-        projects: projectIds,
-        shareWithAll: input.shareWithAll,
-      },
-      properties: {
-        query: input.jql,
-        syncDate: Date.now(),
-        syncFilter: input.syncFilter,
-      },
-    }
-  );
 
   return {
     jiraBaseUrl: baseUrl,
-    name: input.filterName,
-    jql: input.jql,
-    groupNames: input.groupNames,
-    projectKeys: input.projectKeys,
-    shareWithAll: input.shareWithAll,
-    syncFilter: input.syncFilter,
+    dryRun,
+    step,
+    claimed,
+    updated,
+    restored,
+    failed,
+    skippedForTime,
+    ...(dryRun ? { planned } : {}),
+    waitForSync: claimed.some((item) => !item.alreadyOwned),
+  };
+}
+
+export async function createEnhancedSearchFilters(
+  jiraBaseUrl: string,
+  filters: FilterToCreate[],
+  dryRun: boolean
+): Promise<CreateEnhancedSearchFiltersResult> {
+  if (filters.length === 0) {
+    throw new Error("No filters were provided to create.");
+  }
+
+  const baseUrl = normalizeJiraBaseUrl(jiraBaseUrl);
+  const startedAt = Date.now();
+  const forge = await ForgeEsClient.connect(baseUrl);
+  const created: string[] = [];
+  const failed: string[] = [];
+  const skippedForTime: string[] = [];
+  const planned: unknown[] = [];
+
+  for (let i = 0; i < filters.length; i++) {
+    const filter = filters[i];
+    if (!filter) {
+      continue;
+    }
+    if (Date.now() - startedAt > TIME_BUDGET_MS) {
+      skippedForTime.push(filter.name);
+      continue;
+    }
+    if (i > 0) {
+      await sleep(PAUSE_BETWEEN_FILTERS_MS);
+    }
+
+    try {
+      const newEsFilterBody = {
+        filter: {
+          jql: PLACEHOLDER_FILTER_JQL,
+          name: filter.name,
+          groups: filter.groups,
+          projects: await resolveProjectIds(baseUrl, filter.projectKeys),
+          shareWithAll: filter.shareWithAll,
+        },
+        properties: {
+          query: filter.esJql,
+          syncDate: Date.now(),
+          syncFilter: filter.syncFilter,
+        },
+      };
+
+      if (dryRun) {
+        planned.push(newEsFilterBody);
+        created.push(filter.name);
+        continue;
+      }
+
+      const jiraFilter = await forge.invoke<{ id?: string | number }>(
+        ES_FILTERS_PATH,
+        "POST",
+        newEsFilterBody,
+        RETRY_WRITE
+      );
+      created.push(`${filter.name} (ID ${jiraFilter?.id ?? "unknown"})`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      failed.push(`${filter.name}: ${message}`);
+    }
+  }
+
+  return {
+    jiraBaseUrl: baseUrl,
+    dryRun,
     created,
+    failed,
+    skippedForTime,
+    ...(dryRun ? { planned } : {}),
   };
 }
 
 export async function deleteEnhancedSearchFilters(
   jiraBaseUrl: string,
-  filterIds: string[]
+  filterIds: string[],
+  dryRun: boolean,
+  step: DeleteStep
 ): Promise<DeleteEnhancedSearchFiltersResult> {
   const baseUrl = normalizeJiraBaseUrl(jiraBaseUrl);
   const ids = normalizeFilterIds(filterIds);
   const filters = await lookupFilters(baseUrl, ids);
-
   const notFound = ids.filter((id) => !filters.has(id));
-  const enhancedSearch = ids
-    .filter((id) => filters.has(id) && isEsManaged(filters.get(id)!))
-    .map((id) => filters.get(id)!);
-  const jira = ids
-    .filter((id) => filters.has(id) && !isEsManaged(filters.get(id)!))
-    .map((id) => filters.get(id)!);
-
+  const accountId = await getAccountId(baseUrl);
+  const hasEnhancedSearch = ids.some((id) => {
+    const filter = filters.get(id);
+    return filter !== undefined && isEsManaged(filter);
+  });
   const forge =
-    enhancedSearch.length > 0 ? await ForgeEsClient.connect(baseUrl) : undefined;
-
+    step === "delete" && hasEnhancedSearch ? await ForgeEsClient.connect(baseUrl) : undefined;
+  const ownIds = new Set(
+    (forge ? await loadOwnEsFilters(forge) : []).map((filter) => String(filter.id))
+  );
+  const startedAt = Date.now();
+  const claimed: ClaimedFilter[] = [];
+  const nativeFilters: DeletedFilter[] = [];
   const deletedJira: DeletedFilter[] = [];
-  for (const filter of jira) {
-    const id = String(filter.id);
-    try {
-      await requestJson(`${baseUrl}/rest/api/3/filter/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-      });
-      deletedJira.push(describeDeleted(filter));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `${message} Deleted so far: Jira [${deletedJira.map((item) => item.id).join(", ")}].`
-      );
-    }
-  }
-
   const deletedEnhancedSearch: DeletedFilter[] = [];
-  for (const filter of enhancedSearch) {
-    const id = String(filter.id);
+  const failed: string[] = [];
+  const skippedForTime: string[] = [];
+  const planned: NonNullable<DeleteEnhancedSearchFiltersResult["planned"]> = [];
+
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    if (!id || !filters.has(id)) {
+      continue;
+    }
+    const filter = filters.get(id)!;
+    if (Date.now() - startedAt > TIME_BUDGET_MS) {
+      skippedForTime.push(id);
+      continue;
+    }
+    if (
+      planned.length +
+        claimed.length +
+        nativeFilters.length +
+        deletedJira.length +
+        deletedEnhancedSearch.length +
+        failed.length >
+      0
+    ) {
+      await sleep(PAUSE_BETWEEN_FILTERS_MS);
+    }
+
     try {
-      await forge!.invoke(
-        `/sr-dispatcher/jira/token/enhanced-search-filters/${encodeURIComponent(id)}`,
-        "DELETE"
-      );
+      const ownerAccountId = filter.owner?.accountId;
+      if (!ownerAccountId) {
+        throw new Error(`Filter ${id} did not include an owner accountId.`);
+      }
+      const enhancedSearch = isEsManaged(filter);
+
+      if (step === "claim") {
+        if (!enhancedSearch) {
+          nativeFilters.push(describeDeleted(filter));
+          if (dryRun) {
+            planned.push({ id, name: filter.name, action: "delete-jira" });
+          }
+          continue;
+        }
+        const alreadyOwned = ownerAccountId === accountId;
+        const claimedFilter: ClaimedFilter = {
+          filterId: id,
+          name: filter.name,
+          originalOwnerAccountId: ownerAccountId,
+          alreadyOwned,
+        };
+        if (dryRun) {
+          planned.push({
+            id,
+            name: filter.name,
+            action: alreadyOwned ? "already-owned" : "claim",
+            originalOwnerAccountId: ownerAccountId,
+          });
+        } else if (!alreadyOwned) {
+          await setFilterOwner(baseUrl, id, accountId);
+        }
+        claimed.push(claimedFilter);
+        continue;
+      }
+
+      if (!enhancedSearch) {
+        if (dryRun) {
+          planned.push({ id, name: filter.name, action: "delete-jira" });
+        } else {
+          await requestJson(`${baseUrl}/rest/api/3/filter/${encodeURIComponent(id)}`, {
+            method: "DELETE",
+          });
+        }
+        deletedJira.push(describeDeleted(filter));
+        continue;
+      }
+
+      if (ownerAccountId !== accountId) {
+        throw new Error(
+          `Filter ${id} is owned by ${ownerAccountId}. Run step "claim", ask the user for their filter sync interval (the default is 5 minutes; they can change it in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period), wait at least that long, then run "delete". Do not change the owner back.`
+        );
+      }
+      if (!ownIds.has(id)) {
+        throw new Error(
+          `Enhanced Search has not caught up for filter ${id}. It is not in the API user's own Enhanced Search filters yet. Ask the user for their filter sync interval. The default is 5 minutes. They can view or change it in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period. Wait at least that long, then run delete again. Do not change the owner back.`
+        );
+      }
+      if (dryRun) {
+        planned.push({ id, name: filter.name, action: "delete-enhanced-search" });
+      } else {
+        await forge!.invoke(
+          `${ES_FILTERS_PATH}/${encodeURIComponent(id)}`,
+          "DELETE",
+          undefined,
+          RETRY_WRITE
+        );
+      }
       deletedEnhancedSearch.push(describeDeleted(filter));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `${message} Deleted so far: Enhanced Search [${deletedEnhancedSearch.map((item) => item.id).join(", ")}], Jira [${deletedJira.map((item) => item.id).join(", ")}].`
-      );
+      failed.push(`${id}: ${message}`);
     }
   }
 
-  return { jiraBaseUrl: baseUrl, deletedEnhancedSearch, deletedJira, notFound };
+  return {
+    jiraBaseUrl: baseUrl,
+    dryRun,
+    step,
+    claimed,
+    nativeFilters,
+    deletedEnhancedSearch,
+    deletedJira,
+    failed,
+    skippedForTime,
+    notFound,
+    ...(dryRun ? { planned } : {}),
+    waitForSync: claimed.some((item) => !item.alreadyOwned),
+  };
 }

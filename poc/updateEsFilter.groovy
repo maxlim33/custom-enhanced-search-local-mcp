@@ -2,8 +2,10 @@ import groovy.json.JsonOutput
 
 // ---------------------------------------------------------------------------
 // Inputs
-// Note: this only updates the ES JQL query as POC.
+// UNSUPPORTED POC. Two runs: set step to 'claim', then set step to 'apply'.
 // ---------------------------------------------------------------------------
+final step = 'claim' // 'claim' or 'apply'. After claim, follow the log before setting this to 'apply'.
+final originalOwnerAccountId = '' // From the claim log. Leave blank when the API user already owned the filter.
 final filterId = '14524'
 final esJql        = 'issueFunction in linkedIssuesOf("project = SHR")'
 final filterName   = 'testUpdate'
@@ -15,6 +17,37 @@ final syncFilter   = false
 final SITE      = baseUrl
 final EMAIL     = MLIM_EMAIL     // Save in Script Variables
 final API_TOKEN = MLIM_API_TOKEN
+
+assert step in ['claim', 'apply'] : "step must be 'claim' or 'apply'. Received: ${step}"
+
+// accountId of the API token user
+final String accountId = get("${SITE}/rest/api/3/myself")
+    .basicAuth(EMAIL, API_TOKEN)
+    .asObject(Map).body['accountId']?.toString()
+assert accountId : "Jira /myself did not include an accountId."
+
+def currentFilter = get("${SITE}/rest/api/3/filter/${filterId}")
+    .basicAuth(EMAIL, API_TOKEN)
+    .queryString('overrideSharePermissions', true)
+    .asObject(Map).body
+def currentFilterOwnerAccountId = currentFilter['owner']?.getAt('accountId')?.toString()
+assert currentFilterOwnerAccountId : "Filter ${filterId} did not include an owner accountId."
+
+if (step == 'claim') {
+    if (currentFilterOwnerAccountId == accountId) {
+        logger.info("Filter ${filterId} is already owned by the API user. originalOwnerAccountId=${accountId}. The filter was not updated and the owner was not changed. Set step to 'apply'. Leave originalOwnerAccountId blank, or set it to ${accountId}.")
+    } else {
+        put("${SITE}/rest/api/3/filter/${filterId}/owner")
+            .basicAuth(EMAIL, API_TOKEN)
+            .header('Content-Type', 'application/json')
+            .body([accountId: accountId])
+            .asObject(Map)
+        logger.info("Claimed filter ${filterId}. originalOwnerAccountId=${currentFilterOwnerAccountId}. The filter was not updated and the owner was not restored. Wait at least one filter sync interval, then set step to 'apply' and pass originalOwnerAccountId. The default interval is 5 minutes. It can be viewed or changed in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period. During the wait the original owner cannot edit the filter.")
+    }
+    return
+}
+
+assert currentFilterOwnerAccountId == accountId : "Filter ${filterId} is owned by ${currentFilterOwnerAccountId}. Run step 'claim', wait at least one filter sync interval, then run 'apply' with originalOwnerAccountId. The default interval is 5 minutes. It can be viewed or changed in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period."
 
 // ---------------------------------------------------------------------------
 
@@ -131,123 +164,70 @@ invokeExtension = { String path, String method, Map additionalHeaders = [:], Map
     return invokeExtensionResponse.body['data']['invokeExtension']['response']['body']?['payload']?['body']
 }
 
-// accountId of the API token user (cloudId and activationId already come from the setup above)
-final String accountId = get("${SITE}/rest/api/3/myself")
-    .basicAuth(EMAIL, API_TOKEN)
-    .asObject(Map).body['accountId']
+// Own filters only. Do not read shared-filters; a missing id means Enhanced Search has not synced the new owner yet.
+def ownEsFilters = invokeExtension("/sr-dispatcher/jira/token/enhanced-search-filters", "GET") as List
+def currentEsFilter = ownEsFilters.find { it['id']?.toString() == filterId }
+assert currentEsFilter : "Enhanced Search has not caught up for filter ${filterId}. It is not in the API user's own Enhanced Search filters yet. Wait at least one filter sync interval, then run apply again. The default interval is 5 minutes. It can be viewed or changed in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period."
+currentEsFilter['name'] = currentFilter['name']
 
-def currentFilter = get("${SITE}/rest/api/3/filter/${filterId}")
-    .basicAuth(EMAIL, API_TOKEN)
-    .queryString('overrideSharePermissions', true)
-    .asObject(Map).body
-def currentFilterOwnerAccountId = currentFilter['owner']['accountId']
+def oldFilter = [
+    filter    : [
+        jql : currentEsFilter['jqlQuery'],
+        name: currentEsFilter['name'],
+    ],
+    properties: [
+        query                     : currentEsFilter['jqlQuery'],
+        syncDate                  : currentEsFilter['syncDate'],
+        handlersOver25Seconds     : currentEsFilter['handlersOver25Seconds'],
+        lastSyncSearchDuration    : currentEsFilter['lastSyncSearchDuration'],
+        rhsValuesExceeded         : currentEsFilter['rhsValuesExceeded'],
+        syncFilter                : currentEsFilter['syncFilter'],
+        totalIssuesFetchedLastSync: currentEsFilter['totalIssuesFetchedLastSync']
+    ]
+]
 
-if (currentFilterOwnerAccountId != accountId) {
-    put("${SITE}/rest/api/3/filter/${filterId}/owner")
-        .header('Content-Type', 'application/json')
-        .body([accountId: accountId])
+def projectIds = projectKeys.collate(50).collectMany { List<String> keyBatch ->
+    def values = get("${SITE}/rest/api/3/project/search")
+        .basicAuth(EMAIL, API_TOKEN)
+        .queryString('keys', keyBatch)
+        .queryString('maxResults', 50)
         .asObject(Map)
+        .body['values'] as List<Map>
+    values.collect { it['id'] }
 }
 
-try {
-    def oldFilter
-    if (currentFilter['owner']['accountId'] == accountId) {
-        // Get filters CREATED BY YOU. No pagination.
-        def ownEsFilters = invokeExtension("/sr-dispatcher/jira/token/enhanced-search-filters", "GET") as List
-        def currentEsFilter = ownEsFilters.find { it['id']?.toString() == filterId }
-        assert currentEsFilter : "Enhanced Search filter ${filterId} not found in your own filters"
-        currentEsFilter['name'] = currentFilter['name']
-
-        oldFilter = [
-            filter    : [
-                jql : currentEsFilter['jqlQuery'],
-                name: currentEsFilter['name'],
-            ],
-            properties: [
-                query                     : currentEsFilter['jqlQuery'],
-                syncDate                  : currentEsFilter['syncDate'],
-                handlersOver25Seconds     : currentEsFilter['handlersOver25Seconds'],
-                lastSyncSearchDuration    : currentEsFilter['lastSyncSearchDuration'],
-                rhsValuesExceeded         : currentEsFilter['rhsValuesExceeded'],
-                syncFilter                : currentEsFilter['syncFilter'],
-                totalIssuesFetchedLastSync: currentEsFilter['totalIssuesFetchedLastSync']
-            ]
-        ]
-    } else {
-        // Get filters SHARED WITH YOU. Paginated: the response is
-        //   [filters: [...], page: [startAt, total, pageSize (fixed at 25, maxResults is ignored), isLast]]
-        // startAt is an offset into the underlying Jira filters. Each page drops non-ES filters and
-        // re-sorts what is left, so a page can hold fewer than pageSize filters. Always advance
-        // startAt by page.pageSize, never by the number of filters returned, or pages overlap.
-        def currentEsFilter = null
-        def startAt = 0
-        while (!currentEsFilter) {
-            def sharedPage = invokeExtension("/sr-dispatcher/jira/token/shared-filters?startAt=${startAt}", "GET") as Map
-            currentEsFilter = (sharedPage?['filters'] as List)?.find { it['filter']['id']?.toString() == filterId }
-            if (currentEsFilter) break
-
-            def page     = sharedPage?['page'] as Map
-            def pageSize = (page?['pageSize'] ?: 0) as Integer
-            def total    = (page?['total'] ?: 0) as Integer
-            if (!page || page['isLast'] || pageSize <= 0) break
-            startAt += pageSize
-            if (startAt >= total) break
-        }
-
-        oldFilter = [
-            filter    : [
-                jql : currentEsFilter['properties']['jqlQuery'],
-                name: currentEsFilter['filter']['name'],
-            ],
-            properties: [
-                query                     : currentEsFilter['properties']['jqlQuery'],
-                syncDate                  : currentEsFilter['properties']['syncDate'],
-                handlersOver25Seconds     : currentEsFilter['properties']['handlersOver25Seconds'],
-                lastSyncSearchDuration    : currentEsFilter['properties']['lastSyncSearchDuration'],
-                rhsValuesExceeded         : currentEsFilter['properties']['rhsValuesExceeded'],
-                syncFilter                : currentEsFilter['properties']['syncFilter'],
-                totalIssuesFetchedLastSync: currentEsFilter['properties']['totalIssuesFetchedLastSync']
-            ]
-        ]
-    }
-
-    def projectIds = projectKeys.collate(50).collectMany { List<String> keyBatch ->
-        def values = get("${SITE}/rest/api/3/project/search")
-            .basicAuth(EMAIL, API_TOKEN)
-            .queryString('keys', keyBatch)
-            .queryString('maxResults', 50)
-            .asObject(Map)
-            .body['values'] as List<Map>
-        values.collect { it['id'] }
-    }
-
-    def updateEsFilterBody = [
-        newFilter: [
-            filter    : [
-                jql: "created > 3000-12-12",
-                name: filterName,
-                groups: groupNames,
-                projects: projectIds,
-                shareWithAll: false
-            ],
-            properties: [
-                query   : esJql,
-                syncDate: new Date().time,
-                syncFilter: syncFilter
-            ]
+def updateEsFilterBody = [
+    newFilter: [
+        filter    : [
+            jql: "created > 3000-12-12",
+            name: filterName,
+            groups: groupNames,
+            projects: projectIds,
+            shareWithAll: false
         ],
-        oldFilter: oldFilter
-    ]
-    if (shareWithAll) {
-        updateEsFilterBody['newFilter']['filter']['shareWithAll'] = true
-    }
+        properties: [
+            query   : esJql,
+            syncDate: new Date().time,
+            syncFilter: syncFilter
+        ]
+    ],
+    oldFilter: oldFilter
+]
+if (shareWithAll) {
+    updateEsFilterBody['newFilter']['filter']['shareWithAll'] = true
+}
 
-    invokeExtension("/sr-dispatcher/jira/token/enhanced-search-filters/${filterId}", "PUT", [:], updateEsFilterBody)
-} finally {
-    if (currentFilterOwnerAccountId != accountId) {
-        put("${SITE}/rest/api/3/filter/${filterId}/owner")
-            .header('Content-Type', 'application/json')
-            .body([accountId: currentFilterOwnerAccountId])
-            .asObject(Map)
-    }
+invokeExtension("/sr-dispatcher/jira/token/enhanced-search-filters/${filterId}", "PUT", [:], updateEsFilterBody)
+logger.info("Updated filter ${filterId}.")
+
+def ownerToRestore = originalOwnerAccountId?.toString()?.trim()
+if (ownerToRestore && ownerToRestore != accountId) {
+    put("${SITE}/rest/api/3/filter/${filterId}/owner")
+        .basicAuth(EMAIL, API_TOKEN)
+        .header('Content-Type', 'application/json')
+        .body([accountId: ownerToRestore])
+        .asObject(Map)
+    logger.info("Restored filter ${filterId} to owner ${ownerToRestore}.")
+} else {
+    logger.info("Filter ${filterId} stays with the API user. The owner was not changed.")
 }
