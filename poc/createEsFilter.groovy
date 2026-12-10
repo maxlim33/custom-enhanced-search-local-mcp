@@ -250,21 +250,43 @@ invokeExtension = { String path, String method, Set<Integer> retryOn, Map additi
 // ---------------------------------------------------------------------------
 
 def lookUpProjectIds = { List<String> projectKeys ->
-    (projectKeys ?: []).collate(50).collectMany { List<String> keyBatch ->
-        def page = withRetry("Look up projects ${keyBatch}", RETRY_READ) {
-            fromHttp(get("${SITE}/rest/api/3/project/search")
-                .basicAuth(EMAIL, API_TOKEN)
-                .queryString('keys', keyBatch)
-                .queryString('maxResults', 50)
-                .asObject(Map))
+    def keys = (projectKeys ?: []).collect { it?.toString()?.trim() }.findAll { it }
+    if (!keys) return []
+    def ids = []
+    def found = [] as Set
+    keys.collate(50).each { List<String> keyBatch ->
+        def startAt = 0
+        while (true) {
+            def page = withRetry("Look up projects ${keyBatch}", RETRY_READ) {
+                fromHttp(get("${SITE}/rest/api/3/project/search")
+                    .basicAuth(EMAIL, API_TOKEN)
+                    .queryString('keys', keyBatch)
+                    .queryString('startAt', startAt)
+                    .queryString('maxResults', 50)
+                    .asObject(Map))
+            }
+            def values = (page['values'] as List<Map>) ?: []
+            values.each {
+                if (it['id'] != null) ids << it['id'].toString()
+                if (it['key']) found << it['key'].toString()
+            }
+            if (!values || page['isLast'] != false) break
+            startAt += values.size()
         }
-        (page['values'] as List<Map>).collect { it['id'] }
     }
+    def missing = keys.findAll { !(it in found) }
+    if (missing) {
+        throw new RuntimeException("Could not resolve Jira project keys: ${missing.join(', ')}")
+    }
+    ids
 }
+
+assert filtersToCreate : "No filters were provided to create."
 
 def created = []
 def failed  = []
 def skipped = []
+def planned = []
 
 logger.info("${DRY_RUN ? 'DRY RUN: ' : ''}${filtersToCreate.size()} filter(s) to create on ${SITE} as ${EMAIL}")
 
@@ -282,17 +304,18 @@ filtersToCreate.eachWithIndex { Map f, int i ->
                 name        : f.name,
                 groups      : f.groups ?: [],
                 projects    : lookUpProjectIds(f.projectKeys as List<String>),
-                shareWithAll: f.shareWithAll ?: false,
+                shareWithAll: f.containsKey('shareWithAll') ? f.shareWithAll : false,
             ],
             properties: [
                 query     : f.esJql,
                 syncDate  : new Date().time,
-                syncFilter: f.syncFilter,
+                syncFilter: f.containsKey('syncFilter') ? f.syncFilter : true,
             ]
         ]
 
         if (DRY_RUN) {
             logger.info("DRY RUN: would create '${f.name}': ${JsonOutput.toJson(newEsFilterBody)}")
+            planned << newEsFilterBody
             created << f.name
             return
         }
@@ -307,11 +330,13 @@ filtersToCreate.eachWithIndex { Map f, int i ->
 }
 
 def summary = [
-    dryRun : DRY_RUN,
-    created: created,
-    failed : failed,
-    skippedForTime: skipped,
+    jiraBaseUrl    : SITE,
+    dryRun         : DRY_RUN,
+    created        : created,
+    failed         : failed,
+    skippedForTime : skipped,
 ]
+if (DRY_RUN) summary.planned = planned
 logger.info("Summary: ${JsonOutput.prettyPrint(JsonOutput.toJson(summary))}")
 if (skipped) logger.warn("Ran out of time. Run these again in a new batch: ${skipped}")
 return summary
