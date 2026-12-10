@@ -4,6 +4,14 @@ The next Enhanced Search release runs issue functions in native Jira search. Tho
 
 Until then, migrating ScriptRunner for Jira Data Center JQL filters to Cloud means recreating them as [Enhanced Search](https://docs.adaptavist.com/sr4jc/latest/features/scriptrunner-enhanced-search/) filters, which the Jira filter API cannot manage. This server covers that gap. Claude starts it as a local stdio server and talks to the Forge Enhanced Search app as the API user in the config.
 
+This repository was created with AI. Use it carefully. It is a starting point, and it is outside the [Adaptavist product support SLA](https://www.theadaptavistgroup.com/policy/product-support-sla). The source of truth for create, update, and delete is the proof-of-concept scripts in [`poc/`](poc/):
+
+- [`poc/createEsFilter.groovy`](poc/createEsFilter.groovy)
+- [`poc/updateEsFilter.groovy`](poc/updateEsFilter.groovy)
+- [`poc/deleteEsFilters.groovy`](poc/deleteEsFilters.groovy)
+
+When the TypeScript tools and those scripts disagree, follow the Groovy files.
+
 The Jira site is not stored in the server config. Each tool takes `jiraBaseUrl`, and Claude confirms that URL with you before it changes anything.
 
 ## Quick start
