@@ -17,9 +17,13 @@ import groovy.json.JsonOutput
  *                    ScriptRunner settings:
  *                    https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period
  *                    During that wait the original owner cannot edit the filter.
- *   step = 'apply'   Update a filter only after Enhanced Search lists it under the API user.
- *                    Copy originalOwnerAccountId from the claim summary. After a successful
- *                    update, the script gives the filter back to that owner.
+ *   step = 'apply'   Update an Enhanced Search filter, or add an existing native Jira filter to
+ *                    Enhanced Search. oldFilter.jql and oldFilter.name come from the Jira filter.
+ *                    Enhanced Search properties come from the API user's own list, then from
+ *                    filters shared with that user. A native filter is in neither list, so those
+ *                    properties are empty defaults and the update still adds it to Enhanced Search.
+ *                    Copy originalOwnerAccountId from the claim summary. After a successful update,
+ *                    the script gives the filter back to that owner.
  *
  * Before you run it:
  *   1. Check your JQL queries are valid. This script doesn't validate them.
@@ -305,6 +309,7 @@ if (step == 'apply') {
                 .header("Accept", "application/json")
                 .body(JsonOutput.toJson(query))
                 .asObject(Map)
+            logger.warn "invokeExtensionResponse: ${resp.body}"
 
             def outer = fromHttp(resp)
             Integer outerStatus = outer.status < 300 ? (errorStatus(outer.body) ?: outer.status) : outer.status
@@ -352,6 +357,7 @@ filtersToUpdate.eachWithIndex { Map f, int i ->
     try {
         if (!filterId) throw new RuntimeException("Filter at index ${i} is missing filterId.")
         def currentFilter = getJiraFilter(filterId)
+        logger.warn "currentFilter: $currentFilter"
         def currentOwnerAccountId = currentFilter['owner']?.getAt('accountId')?.toString()
         if (!currentOwnerAccountId) {
             throw new RuntimeException("Filter ${filterId} did not include an owner accountId.")
@@ -380,24 +386,63 @@ filtersToUpdate.eachWithIndex { Map f, int i ->
 
         def originalOwnerAccountId = f.originalOwnerAccountId?.toString()?.trim() ?: accountId
         def currentEsFilter = ownEsFilters.find { it['id']?.toString() == filterId }
-        if (!currentEsFilter) {
-            throw new RuntimeException("Enhanced Search has not caught up for filter ${filterId}. It is not in the API user's own Enhanced Search filters yet. ${SYNC_INTERVAL_HELP} Wait at least that long, then run apply again.")
-        }
-
-        def oldFilter = [
-            filter    : [
-                jql : currentEsFilter['jqlQuery'],
-                name: currentFilter['name'],
-            ],
-            properties: [
+        def esProperties
+        if (currentEsFilter) {
+            esProperties = [
                 query                     : currentEsFilter['jqlQuery'],
                 syncDate                  : currentEsFilter['syncDate'],
                 handlersOver25Seconds     : currentEsFilter['handlersOver25Seconds'],
                 lastSyncSearchDuration    : currentEsFilter['lastSyncSearchDuration'],
                 rhsValuesExceeded         : currentEsFilter['rhsValuesExceeded'],
                 syncFilter                : currentEsFilter['syncFilter'],
-                totalIssuesFetchedLastSync: currentEsFilter['totalIssuesFetchedLastSync']
+                totalIssuesFetchedLastSync: currentEsFilter['totalIssuesFetchedLastSync'],
             ]
+        } else {
+            // The Jira owner may already be the API user while Enhanced Search still lists the
+            // filter under filters shared with that user. Page shared-filters the same way as
+            // the single-filter proof of concept: advance startAt by page.pageSize.
+            def sharedEsFilter = null
+            def startAt = 0
+            while (!sharedEsFilter) {
+                def sharedPage = invokeExtension("/sr-dispatcher/jira/token/shared-filters?startAt=${startAt}", "GET", RETRY_READ) as Map
+                sharedEsFilter = (sharedPage?['filters'] as List)?.find { it['filter']?.getAt('id')?.toString() == filterId }
+                if (sharedEsFilter) break
+
+                def page = sharedPage?['page'] as Map
+                def pageSize = (page?['pageSize'] ?: 0) as Integer
+                def total = (page?['total'] ?: 0) as Integer
+                if (!page || page['isLast'] || pageSize <= 0) break
+                startAt += pageSize
+                if (startAt >= total) break
+            }
+            def sharedProperties = sharedEsFilter?.getAt('properties')
+            currentEsFilter = sharedEsFilter
+            esProperties = sharedProperties ? [
+                query                     : sharedProperties['jqlQuery'],
+                syncDate                  : sharedProperties['syncDate'],
+                handlersOver25Seconds     : sharedProperties['handlersOver25Seconds'],
+                lastSyncSearchDuration    : sharedProperties['lastSyncSearchDuration'],
+                rhsValuesExceeded         : sharedProperties['rhsValuesExceeded'],
+                syncFilter                : sharedProperties['syncFilter'],
+                totalIssuesFetchedLastSync: sharedProperties['totalIssuesFetchedLastSync'],
+            ] : [
+                query                     : '',
+                syncDate                  : 0,
+                handlersOver25Seconds     : [],
+                lastSyncSearchDuration    : 0,
+                rhsValuesExceeded         : [],
+                syncFilter                : false,
+                totalIssuesFetchedLastSync: 0,
+            ]
+        }
+        logger.warn "currentEsFilter: $currentEsFilter"
+
+        def oldFilter = [
+            filter    : [
+                jql : currentFilter['jql'],
+                name: currentFilter['name'],
+            ],
+            properties: esProperties,
         ]
         def newEsFilterBody = [
             newFilter: [

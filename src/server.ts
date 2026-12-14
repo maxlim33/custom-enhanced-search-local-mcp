@@ -18,7 +18,7 @@ export function getServer(): McpServer {
     {
       title: "Update Enhanced Search filters",
       description:
-        "Updates one or more ScriptRunner for Jira Cloud Enhanced Search filters. Does not validate JQL. dryRun defaults to true. step \"claim\" only changes Jira ownership to the API user and returns each original owner. When waitForSync is true, ask the user to input their filter sync interval before apply. The default is 5 minutes. They can view or change it in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period. Wait at least the interval they give. step \"apply\" updates a filter only after Enhanced Search lists it under the API user, then restores originalOwnerAccountId when that is someone else. shareWithAll true ignores groups and projects. Pass jiraBaseUrl only after the user has explicitly confirmed that exact site.",
+        "Updates one or more filters through ScriptRunner for Jira Cloud Enhanced Search. Does not validate JQL. dryRun defaults to true. step \"claim\" only changes Jira ownership to the API user and returns each original owner. When waitForSync is true, ask the user to input their filter sync interval before apply. The default is 5 minutes. They can view or change it in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period. Wait at least the interval they give. step \"apply\" updates an Enhanced Search filter, or adds an existing native Jira filter to Enhanced Search. The previous Jira JQL and name are sent as oldFilter. If Enhanced Search has no record yet, empty sync properties are sent and the filter is still added. Then it restores originalOwnerAccountId when that is someone else. shareWithAll true ignores groups and projects. Pass jiraBaseUrl only after the user has explicitly confirmed that exact site.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -39,7 +39,7 @@ export function getServer(): McpServer {
         step: z
           .enum(["claim", "apply"])
           .describe(
-            'claim transfers Jira ownership to the API user and does not edit the filter. apply updates the filter after Enhanced Search has caught up, then restores the original owner.'
+            'claim transfers Jira ownership to the API user and does not edit the filter. apply updates an Enhanced Search filter, or adds an existing native Jira filter to Enhanced Search, then restores the original owner.'
           ),
         filters: z
           .array(
@@ -105,7 +105,7 @@ export function getServer(): McpServer {
     {
       title: "Create Enhanced Search filters",
       description:
-        "Creates one or more ScriptRunner for Jira Cloud Enhanced Search filters, owned by the API token account. Does not validate JQL. dryRun defaults to true and returns the requests it would send. A real run retries rate limits only, pauses between filters, stops after three minutes, and reports each filter as created, failed, or skipped. shareWithAll true ignores groups and projects. Pass jiraBaseUrl only after the user has explicitly confirmed that exact site.",
+        "Creates one or more ScriptRunner for Jira Cloud Enhanced Search filters. Does not validate JQL. The filter is always created as the API token account. ownerAccountId then changes the Jira owner to that account. Enhanced Search still lists the filter under the API user until the next filter sync. When waitForSync is true, tell the user the Jira owner is already the target account. The default sync interval is 5 minutes. They can view or change it in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period. Ask them for their interval when you say how long to wait. dryRun defaults to true and returns the requests it would send. A real run retries rate limits only, pauses between filters, stops after three minutes, and reports each filter as created, failed, or skipped. shareWithAll true ignores groups and projects. Pass jiraBaseUrl only after the user has explicitly confirmed that exact site.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -149,6 +149,13 @@ export function getServer(): McpServer {
                 .boolean()
                 .default(true)
                 .describe("When true, Enhanced Search keeps the Jira filter results in sync with the ES query"),
+              ownerAccountId: z
+                .string()
+                .min(1)
+                .optional()
+                .describe(
+                  "Atlassian account id that should own the filter. Omit it to leave the filter with the API token account. The filter is created first, then the Jira owner is changed."
+                ),
             })
           )
           .min(1)

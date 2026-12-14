@@ -25,7 +25,7 @@ npm run build
 
 `dist/` is not committed, so build before Claude starts the server. After you change this project, run `npm run build` again and restart Claude.
 
-Create the API token from the account that should own new filters and that can see the filters you update or delete. [Create an Atlassian API token](https://id.atlassian.com/manage-profile/security/api-tokens).
+Create the API token from an account that can create the filters and change their owner. New filters are created as that account. Set `ownerAccountId` when someone else should own them. [Create an Atlassian API token](https://id.atlassian.com/manage-profile/security/api-tokens).
 
 ## Add it to Claude
 
@@ -76,9 +76,9 @@ Ask Claude in normal language. It should confirm the site, then call one of thes
 
 ### `create_enhanced_search_filter`
 
-Creates one or more Enhanced Search filters in one call. Every filter is owned by the API token account, and the tool can only do what that account can already do in Enhanced Search. It works with ScriptRunner for Jira Cloud. It does not check that the JQL is valid.
+Creates one or more Enhanced Search filters in one call. Enhanced Search creates each filter as the API token account, so that account must be allowed to create it. Set `ownerAccountId` to hand the Jira owner to someone else after the create. Enhanced Search still lists that filter under the API user until the next [filter sync](https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period). The default interval is 5 minutes. It works with ScriptRunner for Jira Cloud. It does not check that the JQL is valid.
 
-`dryRun` defaults to `true`. The first call lists what it would create. A second call with `dryRun` false creates the filters. The result lists each filter as created, failed, or skipped. Creates are retried only when Jira returns HTTP 429, because a server error can mean the filter was created already. The tool pauses one second between filters and stops starting new ones after three minutes.
+`dryRun` defaults to `true`. The first call lists what it would create, including any owner change. A second call with `dryRun` false creates the filters. The result lists each filter as created, failed, or skipped, and lists owner changes in `ownersChanged`. When `waitForSync` is true, the Jira owner is already the target account and Enhanced Search catches up on the next sync. Creates and owner changes are retried only when Jira returns HTTP 429, because a server error on create can mean the filter was created already. The tool pauses one second between filters and stops starting new ones after three minutes.
 
 | Argument | Required | Meaning |
 | --- | --- | --- |
@@ -91,8 +91,9 @@ Creates one or more Enhanced Search filters in one call. Every filter is owned b
 | `filters[].projectKeys` | no | Project keys to share with, such as `MLIM`. They are resolved to project ids. Default `[]`. |
 | `filters[].shareWithAll` | no | When `true`, share with all logged-in users and ignore groups and projects. Default `false`. |
 | `filters[].syncFilter` | no | When `true`, Enhanced Search keeps the Jira filter results in sync. Default `true`. |
+| `filters[].ownerAccountId` | no | Account id that should own the filter. Omit it to leave the API user as the owner. |
 
-Example: "On https://acme.atlassian.net, dry-run an Enhanced Search filter named Escalations, shared with the MLIM project, JQL `issueFunction in linkedIssuesOf("project = SHR")`, with sync on."
+Example: "On https://acme.atlassian.net, dry-run an Enhanced Search filter named Escalations, shared with the MLIM project, JQL `issueFunction in linkedIssuesOf("project = SHR")`, with sync on, owned by account id 5b10a2844c20165700ede21g."
 
 ### `update_enhanced_search_filter`
 
@@ -101,7 +102,7 @@ Updates one or more Enhanced Search filters. It does not check that the JQL is v
 Jira only lets the owner edit a filter. Enhanced Search moves a filter's details to a new owner on its background sync. The default filter sync interval is 5 minutes. A site can use a longer interval, up to one hour, and that interval applies to filters that are set to sync. Changing the owner and editing the filter in one call can run before that sync, so the filter may briefly keep its old query and settings such as sync can be reset. Use two steps instead:
 
 1. `step: "claim"` makes the API user the Jira owner and returns each `originalOwnerAccountId`. It does not edit the filter. When `waitForSync` is true, Claude asks you for your filter sync interval before it continues. The default is 5 minutes. You can view or change it in [ScriptRunner settings](https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period). Wait at least the interval you give. During that wait the original owners cannot edit those filters.
-2. `step: "apply"` updates a filter only after Enhanced Search lists it as owned by the API user. Pass `originalOwnerAccountId` from the claim result. After the update, the tool gives the filter back to that owner.
+2. `step: "apply"` updates an Enhanced Search filter, or adds an existing native Jira filter to Enhanced Search. The previous Jira JQL and name are sent as the old filter. If Enhanced Search has no record for that id, the sync properties are empty and the filter is still added. Pass `originalOwnerAccountId` from the claim result. After the update, the tool gives the filter back to that owner.
 
 | Argument | Required | Meaning |
 | --- | --- | --- |
@@ -145,7 +146,7 @@ Example: "On https://acme.atlassian.net, claim Enhanced Search filters 14516 and
 The tools assume the values they are given are accurate and that the Enhanced Search call will succeed. A request is treated as done when Jira and Forge accept it. These checks are still open:
 
 - Leave JQL validation to the caller. Create and update send the query they are given.
-- `claim` does not check that Enhanced Search has caught up. `apply` checks the owned-filter list. The tool does not read the filter sync interval from the ScriptRunner settings page. Claude asks the user for it. The default is 5 minutes.
+- `claim` does not check that Enhanced Search has caught up. `apply` reads the owned list, then filters shared with the API user. A native Jira filter is in neither list. Its old Jira JQL and name are sent, the Enhanced Search properties are empty, and the filter is added to Enhanced Search. The tool does not read the filter sync interval from the ScriptRunner settings page. Claude asks the user for it. The default is 5 minutes.
 - Look up each group name before sending it. A missing or mistyped group is forwarded as-is. Project keys are the only share target that is resolved first.
 - Confirm the filter is an Enhanced Search filter before claiming it. Claim changes the Jira owner without reading the Enhanced Search filter list. Delete treats every other visible filter as a normal Jira filter and deletes it with the Jira API.
 - Read the filter back after create and update. Compare the name, Enhanced Search query, shares, and sync flag with what was sent, and fail when they differ.

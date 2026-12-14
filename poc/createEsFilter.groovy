@@ -9,8 +9,12 @@ import groovy.json.JsonOutput
  *
  * Before you run it:
  *   1. Check your JQL queries are valid. This script doesn't validate it.
- *   2. Every filter is created and owned by the account whose API token you use. Use the account
- *      that should own the filters.
+ *   2. Enhanced Search creates every filter as the API token account, so that account must be
+ *      allowed to create it. Set ownerAccountId to give the filter to someone else. The script
+ *      creates it first, then changes the Jira owner. Enhanced Search still lists the filter
+ *      under the API user until the next filter sync. The default interval is 5 minutes.
+ *      Change it in ScriptRunner settings:
+ *      https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period
  *   3. Save that account's email and API token in Script Variables. Every ScriptRunner admin can
  *      read Script Variables, so revoke the token when you're done.
  *   4. Run once with DRY_RUN = true and check the log. Then set DRY_RUN = false.
@@ -26,14 +30,16 @@ final DRY_RUN = true // true: only logs what would be created. Set to false to c
 // One entry per filter to create.
 // shareWithAll: true shares the filter with all logged-in users, and ignores the listed groups and projects.
 // syncFilter: true keeps the Jira filter's results in sync with the ES query.
+// ownerAccountId: Atlassian account id that should own the filter. Leave it blank to keep the API user.
 final filtersToCreate = [
     [
-        name        : 'testCreate9',
-        esJql       : 'issueFunction in linkedIssuesOf("project = SHR")',
-        groups      : ['Amir Test'],
-        projectKeys : ['MLIM', 'SHR'],
-        shareWithAll: false,
-        syncFilter  : true,
+        name          : 'testCreate9',
+        esJql         : 'issueFunction in linkedIssuesOf("project = SHR")',
+        groups        : ['Amir Test'],
+        projectKeys   : ['MLIM', 'SHR'],
+        shareWithAll  : false,
+        syncFilter    : true,
+        ownerAccountId: '',
     ],
 ]
 
@@ -283,10 +289,30 @@ def lookUpProjectIds = { List<String> projectKeys ->
 
 assert filtersToCreate : "No filters were provided to create."
 
+final SYNC_INTERVAL_HELP = "Enhanced Search still lists a transferred filter under the API user until the next filter sync. The default interval is 5 minutes. It can be viewed or changed in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period"
+
+def accountId = withRetry("Get API user", RETRY_READ) {
+    fromHttp(get("${SITE}/rest/api/3/myself")
+        .basicAuth(EMAIL, API_TOKEN)
+        .asObject(Map))
+}['accountId']?.toString()
+assert accountId : "Jira /myself did not include an accountId."
+
+def setFilterOwner = { String filterId, String ownerAccountId ->
+    withRetry("Set owner of filter ${filterId}", RETRY_WRITE) {
+        fromHttp(put("${SITE}/rest/api/3/filter/${filterId}/owner")
+            .basicAuth(EMAIL, API_TOKEN)
+            .header('Content-Type', 'application/json')
+            .body([accountId: ownerAccountId])
+            .asObject(Map))
+    }
+}
+
 def created = []
 def failed  = []
 def skipped = []
 def planned = []
+def ownersChanged = []
 
 logger.info("${DRY_RUN ? 'DRY RUN: ' : ''}${filtersToCreate.size()} filter(s) to create on ${SITE} as ${EMAIL}")
 
@@ -313,30 +339,54 @@ filtersToCreate.eachWithIndex { Map f, int i ->
             ]
         ]
 
+        def ownerAccountId = f.ownerAccountId?.toString()?.trim()
+        def transferOwner = ownerAccountId && ownerAccountId != accountId
+
         if (DRY_RUN) {
-            logger.info("DRY RUN: would create '${f.name}': ${JsonOutput.toJson(newEsFilterBody)}")
-            planned << newEsFilterBody
+            def plan = [create: newEsFilterBody]
+            if (transferOwner) plan.ownerAccountId = ownerAccountId
+            logger.info("DRY RUN: would create '${f.name}': ${JsonOutput.toJson(plan)}")
+            planned << plan
             created << f.name
+            if (transferOwner) ownersChanged << "${f.name} -> ${ownerAccountId}"
             return
         }
 
         def jiraFilter = invokeExtension(ES_FILTERS_PATH, "POST", RETRY_WRITE, [:], newEsFilterBody)
-        logger.info("Created '${f.name}' (Jira filter ID ${jiraFilter?['id']})")
-        created << "${f.name} (ID ${jiraFilter?['id']})"
+        def filterId = jiraFilter?['id']?.toString()
+        logger.info("Created '${f.name}' (Jira filter ID ${filterId ?: 'unknown'})")
+        created << "${f.name} (ID ${filterId ?: 'unknown'})"
+        if (transferOwner) {
+            if (!filterId) {
+                failed << "${f.name}: created, but the response had no filter id, so the owner was not changed."
+            } else {
+                try {
+                    setFilterOwner(filterId, ownerAccountId)
+                    ownersChanged << "${f.name} (ID ${filterId}) -> ${ownerAccountId}"
+                    logger.info("Set owner of '${f.name}' (ID ${filterId}) to ${ownerAccountId}. ${SYNC_INTERVAL_HELP}")
+                } catch (Exception ownerError) {
+                    failed << "${f.name} (ID ${filterId}): created, but setting owner ${ownerAccountId} failed: ${ownerError.message}"
+                }
+            }
+        }
     } catch (Exception e) {
         logger.error("Failed to create '${f.name}': ${e.message}")
         failed << "${f.name}: ${e.message}"
     }
 }
 
+def waitForSync = !ownersChanged.isEmpty()
 def summary = [
     jiraBaseUrl    : SITE,
     dryRun         : DRY_RUN,
     created        : created,
+    ownersChanged  : ownersChanged,
     failed         : failed,
     skippedForTime : skipped,
+    waitForSync    : waitForSync,
 ]
 if (DRY_RUN) summary.planned = planned
 logger.info("Summary: ${JsonOutput.prettyPrint(JsonOutput.toJson(summary))}")
+if (waitForSync) logger.warn("waitForSync is true. The Jira owner is already the target account. ${SYNC_INTERVAL_HELP}")
 if (skipped) logger.warn("Ran out of time. Run these again in a new batch: ${skipped}")
 return summary

@@ -72,9 +72,7 @@ interface RetrieveJiraContextsData {
   }>;
 }
 
-interface OwnEsFilter {
-  id?: string | number;
-  name?: string;
+interface EsSnapshotFields {
   jqlQuery?: unknown;
   syncDate?: unknown;
   handlersOver25Seconds?: unknown;
@@ -82,6 +80,26 @@ interface OwnEsFilter {
   rhsValuesExceeded?: unknown;
   syncFilter?: unknown;
   totalIssuesFetchedLastSync?: unknown;
+}
+
+interface OwnEsFilter extends EsSnapshotFields {
+  id?: string | number;
+  name?: string;
+}
+
+interface SharedEsFilter {
+  filter?: { id?: string | number; name?: string };
+  properties?: EsSnapshotFields;
+}
+
+interface SharedFiltersPage {
+  filters?: SharedEsFilter[];
+  page?: {
+    startAt?: number;
+    total?: number;
+    pageSize?: number;
+    isLast?: boolean;
+  };
 }
 
 interface FilterSnapshot {
@@ -134,15 +152,18 @@ export interface FilterToCreate {
   projectKeys: string[];
   shareWithAll: boolean;
   syncFilter: boolean;
+  ownerAccountId?: string;
 }
 
 export interface CreateEnhancedSearchFiltersResult {
   jiraBaseUrl: string;
   dryRun: boolean;
   created: string[];
+  ownersChanged: string[];
   failed: string[];
   skippedForTime: string[];
   planned?: unknown[];
+  waitForSync: boolean;
 }
 
 export interface DeletedFilter {
@@ -616,30 +637,59 @@ async function resolveProjectIds(
   return ids;
 }
 
-function filterSnapshot(
-  jql: unknown,
-  name: unknown,
-  properties: {
-    syncDate?: unknown;
-    handlersOver25Seconds?: unknown;
-    lastSyncSearchDuration?: unknown;
-    rhsValuesExceeded?: unknown;
-    syncFilter?: unknown;
-    totalIssuesFetchedLastSync?: unknown;
+function snapshotProperties(source: EsSnapshotFields | undefined): Record<string, unknown> {
+  if (!source) {
+    return {
+      query: "",
+      syncDate: 0,
+      handlersOver25Seconds: [],
+      lastSyncSearchDuration: 0,
+      rhsValuesExceeded: [],
+      syncFilter: false,
+      totalIssuesFetchedLastSync: 0,
+    };
   }
-): FilterSnapshot {
   return {
-    filter: { jql, name },
-    properties: {
-      query: orNull(jql),
-      syncDate: orNull(properties.syncDate),
-      handlersOver25Seconds: orNull(properties.handlersOver25Seconds),
-      lastSyncSearchDuration: orNull(properties.lastSyncSearchDuration),
-      rhsValuesExceeded: orNull(properties.rhsValuesExceeded),
-      syncFilter: orNull(properties.syncFilter),
-      totalIssuesFetchedLastSync: orNull(properties.totalIssuesFetchedLastSync),
-    },
+    query: orNull(source.jqlQuery),
+    syncDate: orNull(source.syncDate),
+    handlersOver25Seconds: orNull(source.handlersOver25Seconds),
+    lastSyncSearchDuration: orNull(source.lastSyncSearchDuration),
+    rhsValuesExceeded: orNull(source.rhsValuesExceeded),
+    syncFilter: orNull(source.syncFilter),
+    totalIssuesFetchedLastSync: orNull(source.totalIssuesFetchedLastSync),
   };
+}
+
+function oldFilterFromJira(jira: JiraFilter, source: EsSnapshotFields | undefined): FilterSnapshot {
+  return {
+    filter: { jql: jira.jql ?? "", name: jira.name },
+    properties: snapshotProperties(source),
+  };
+}
+
+async function findSharedEsFilter(
+  forge: ForgeEsClient,
+  filterId: string
+): Promise<SharedEsFilter | undefined> {
+  let startAt = 0;
+  for (;;) {
+    const sharedPage = await forge.invoke<SharedFiltersPage>(
+      `/sr-dispatcher/jira/token/shared-filters?startAt=${startAt}`,
+      "GET"
+    );
+    const current = (sharedPage?.filters ?? []).find(
+      (filter) => String(filter.filter?.id) === filterId
+    );
+    if (current) {
+      return current;
+    }
+    const pageSize = Number(sharedPage?.page?.pageSize ?? 0);
+    const total = Number(sharedPage?.page?.total ?? 0);
+    if (!sharedPage?.page || sharedPage.page.isLast || pageSize <= 0 || startAt + pageSize >= total) {
+      return undefined;
+    }
+    startAt += pageSize;
+  }
 }
 
 async function loadOwnEsFilters(forge: ForgeEsClient): Promise<OwnEsFilter[]> {
@@ -650,21 +700,6 @@ async function loadOwnEsFilters(forge: ForgeEsClient): Promise<OwnEsFilter[]> {
     );
   }
   return ownEsFilters as OwnEsFilter[];
-}
-
-function oldFilterFromOwner(
-  ownEsFilters: OwnEsFilter[],
-  filterId: string,
-  filterName: string
-): FilterSnapshot {
-  const current = ownEsFilters.find((filter) => String(filter.id) === filterId);
-  if (!current) {
-    throw new Error(
-      `Enhanced Search has not caught up for filter ${filterId}. It is not in the API user's own Enhanced Search filters yet. Ask the user for their filter sync interval. The default is 5 minutes. They can view or change it in ScriptRunner settings: https://docs.adaptavist.com/sr4jc/latest/get-started/settings/#filter-sync-interval-period. Wait at least that long, then run apply again.`
-    );
-  }
-
-  return filterSnapshot(current.jqlQuery, filterName, current);
 }
 
 function descriptionText(description: unknown): string {
@@ -827,7 +862,14 @@ export async function updateEnhancedSearchFilters(
       }
 
       const originalOwnerAccountId = filter.originalOwnerAccountId ?? accountId;
-      const oldFilter = oldFilterFromOwner(ownEsFilters, filter.filterId, currentFilter.name);
+      const ownEsFilter = ownEsFilters.find((item) => String(item.id) === filter.filterId);
+      const sharedEsFilter = ownEsFilter
+        ? undefined
+        : await findSharedEsFilter(forge!, filter.filterId);
+      const oldFilter = oldFilterFromJira(
+        currentFilter,
+        ownEsFilter ?? sharedEsFilter?.properties
+      );
       const newEsFilterBody = {
         newFilter: {
           filter: {
@@ -901,9 +943,11 @@ export async function createEnhancedSearchFilters(
   }
 
   const baseUrl = normalizeJiraBaseUrl(jiraBaseUrl);
+  const accountId = await getAccountId(baseUrl);
   const startedAt = Date.now();
   const forge = await ForgeEsClient.connect(baseUrl);
   const created: string[] = [];
+  const ownersChanged: string[] = [];
   const failed: string[] = [];
   const skippedForTime: string[] = [];
   const planned: unknown[] = [];
@@ -937,9 +981,18 @@ export async function createEnhancedSearchFilters(
         },
       };
 
+      const ownerAccountId = filter.ownerAccountId?.trim();
+      const transferTo =
+        ownerAccountId && ownerAccountId !== accountId ? ownerAccountId : undefined;
+
       if (dryRun) {
-        planned.push(newEsFilterBody);
+        planned.push(
+          transferTo ? { create: newEsFilterBody, ownerAccountId: transferTo } : { create: newEsFilterBody }
+        );
         created.push(filter.name);
+        if (transferTo) {
+          ownersChanged.push(`${filter.name} -> ${transferTo}`);
+        }
         continue;
       }
 
@@ -949,7 +1002,25 @@ export async function createEnhancedSearchFilters(
         newEsFilterBody,
         RETRY_WRITE
       );
-      created.push(`${filter.name} (ID ${jiraFilter?.id ?? "unknown"})`);
+      const filterId = jiraFilter?.id != null ? String(jiraFilter.id) : undefined;
+      created.push(`${filter.name} (ID ${filterId ?? "unknown"})`);
+      if (transferTo) {
+        if (!filterId) {
+          failed.push(
+            `${filter.name}: created, but the response had no filter id, so the owner was not changed.`
+          );
+        } else {
+          try {
+            await setFilterOwner(baseUrl, filterId, transferTo);
+            ownersChanged.push(`${filter.name} (ID ${filterId}) -> ${transferTo}`);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            failed.push(
+              `${filter.name} (ID ${filterId}): created, but setting owner ${transferTo} failed: ${message}`
+            );
+          }
+        }
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       failed.push(`${filter.name}: ${message}`);
@@ -960,9 +1031,11 @@ export async function createEnhancedSearchFilters(
     jiraBaseUrl: baseUrl,
     dryRun,
     created,
+    ownersChanged,
     failed,
     skippedForTime,
     ...(dryRun ? { planned } : {}),
+    waitForSync: ownersChanged.length > 0,
   };
 }
 
